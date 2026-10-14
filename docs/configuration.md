@@ -1841,6 +1841,7 @@ MCP_DISABLE_CAPABILITY_GATING=true    # list and run every registered tool
 Set this if tools you expect are missing; it restores the pre-gating behaviour
 so you can confirm gating is the cause (and please open an issue).
 
+
 ### Verifying it
 
 ```bash
@@ -1926,6 +1927,18 @@ disabled, that scope is no longer advertised in `scopes_supported`.
   a tool you disable, that Astrolabe feature stops working.
 
 Wildcards, an allowlist and per-user lists are not supported.
+
+## Disabling Destructive Tools
+
+```bash
+MCP_DISABLE_DESTRUCTIVE_TOOLS=true    # hide and refuse permanent deletes
+```
+
+Hides every tool annotated `destructive_hint=True` (permanent deletes, see
+ADR-017) from `tools/list` and refuses it in `tools/call`. Recoverable
+operations, such as moving to trash, restoring or removing a tag, are not marked
+destructive and stay available. Useful when an agent gets broad write access but
+deletes should remain a human action. Off by default.
 
 ## Tag-Based File Exclusion (Optional)
 
