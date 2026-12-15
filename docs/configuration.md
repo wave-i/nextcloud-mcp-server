@@ -1940,6 +1940,59 @@ operations, such as moving to trash, restoring or removing a tag, are not marked
 destructive and stay available. Useful when an agent gets broad write access but
 deletes should remain a human action. Off by default.
 
+## Writing Collectives Pages That Are Open in the Editor (Optional)
+
+Nextcloud's Text editor locks a page's file (a `files_lock` app lock owned by
+`text`) whenever the page is open in Collectives, in preview as well as in edit
+mode. It releases the lock only when the editor closes cleanly. A closed or
+crashed tab can leave the lock behind for good
+([nextcloud/text#9042](https://github.com/nextcloud/text/issues/9042)). While the
+lock is held, `collectives_update_page_content` is refused with "locked".
+
+Set `COLLECTIVES_RELEASE_EDITOR_LOCK=true` to let the tool release that editor
+lock and write anyway. `nc_webdav_edit_file` does the same for any text file the Text editor
+holds locked, provided the content is still exactly what its edits were applied
+to:
+
+```bash
+COLLECTIVES_RELEASE_EDITOR_LOCK=true
+```
+
+### Behaviour
+
+1. The first write is refused with `423 Locked`, or with `412` when the editor
+   opened the page after it was read (taking a lock changes the etag). For
+   `collectives_update_page_content` this applies to both `content` and
+   `edits`; creating a page never releases a lock. A `412` while the Text
+   editor holds no lock on the file is an ordinary conflict: the etag the
+   caller read is still checked.
+2. The file is read again. Its content must still be exactly what the change
+   was computed on (the `content_hash` the caller read, or for
+   `nc_webdav_edit_file` the content its edits were applied to). Otherwise the
+   write is refused as a conflict and the lock is left alone.
+3. The tool reads the lock. Only the Text editor's lock is released (owner type
+   app, editor `text`). A lock a person set with "Lock file", or another app's
+   lock, is always respected.
+4. Releasing a lock changes the file's etag, so the file is read and checked
+   once more, then written conditional on the fresh etag.
+
+`nc_webdav_edit_file` with `if_match` stays strict: if the etag changed since
+the caller read the file, also because an editor opened it meanwhile, the edit
+is refused and the caller reads again.
+
+What users see (tested on Nextcloud 34, Text 8.0):
+
+| Page state at the time of the write | Result |
+|---|---|
+| closed, lock left behind | written |
+| open in preview | written, and the preview shows the new content |
+| open in edit mode, nobody typing | written, and the editor reloads the content |
+| open in edit mode, someone typing | written. The editor asks whether to keep the local or the remote version, and the other one stays in the version history |
+
+Releasing needs files_lock's permission to unlock the file, which the file's
+owner has. If the user may not release it, the tool reports that and writes
+nothing. Off by default.
+
 ## Tag-Based File Exclusion (Optional)
 
 Some files (contracts, medical records, credentials, private notes) should

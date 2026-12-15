@@ -532,3 +532,118 @@ async def test_read_line_range_stops_before_a_big_line_after_small_ones(
     assert (result.line_end, result.total_lines) == (1, 2)
     (note,) = result.parse_notes
     assert "Continue with line_start=2" in note
+
+
+# ── editor lock (COLLECTIVES_RELEASE_EDITOR_LOCK) ───────────────────────
+
+
+TEXT_LOCK = {"file_id": 7, "owner_type": 1, "editor": "text"}
+
+
+@pytest.fixture
+def editor_locked(webdav, mocker):
+    """The first PUT meets the Text editor's lock, the second one succeeds."""
+    webdav["body"] = b"# Page\n\nold line\n"
+    client = webdav["client"].webdav
+    client.write_file.side_effect = [
+        {"status_code": 423, "message": "File is locked"},
+        {"status_code": 204, "etag": "e3"},
+    ]
+    client.get_lock = AsyncMock(return_value=TEXT_LOCK)
+    client.release_lock = AsyncMock(return_value=True)
+    client.read_file = AsyncMock(
+        return_value=(b"# Page\n\nold line\n", "text/markdown", "e-after-release")
+    )
+    mocker.patch("nextcloud_mcp_server.server.webdav.cfg_bool", return_value=True)
+    return webdav
+
+
+async def test_editor_lock_is_released_and_the_edit_saved(tools, editor_locked):
+    result = await tools["nc_webdav_edit_file"].fn(
+        path="/C/Page.md", edits=[_edit("old line", "new line")], ctx=_ctx()
+    )
+
+    client = editor_locked["client"].webdav
+    client.release_lock.assert_awaited_once_with(7)
+    retry = client.write_file.await_args_list[1]
+    assert retry.args[1] == b"# Page\n\nnew line\n"
+    assert retry.kwargs["if_match"] == "e-after-release"
+    assert result.etag == "e3"
+
+
+async def test_content_changed_behind_the_lock_is_not_overwritten(tools, editor_locked):
+    """Someone's typing reached the file: the edit was computed on older text."""
+    client = editor_locked["client"].webdav
+    client.read_file.return_value = (
+        b"# Page\n\nold line\ntyped\n",
+        "text/markdown",
+        "e-after-release",
+    )
+
+    with pytest.raises(ToolError, match="changed by someone else"):
+        await tools["nc_webdav_edit_file"].fn(
+            path="/C/Page.md", edits=[_edit("old line", "new line")], ctx=_ctx()
+        )
+    assert client.write_file.await_count == 1
+    # The person typing keeps their editor lock.
+    client.get_lock.assert_not_awaited()
+    client.release_lock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "lock",
+    [
+        {"file_id": 7, "owner_type": 0, "editor": None},
+        {"file_id": 7, "owner_type": 1, "editor": "richdocuments"},
+    ],
+    ids=["person", "collabora"],
+)
+@pytest.mark.parametrize("first_status", [423, 412])
+async def test_other_locks_are_never_released(tools, editor_locked, lock, first_status):
+    client = editor_locked["client"].webdav
+    client.get_lock.return_value = lock
+    client.write_file.side_effect = [{"status_code": first_status}]
+
+    with pytest.raises(ToolError, match="locked by a person or another app"):
+        await tools["nc_webdav_edit_file"].fn(
+            path="/C/Page.md", edits=[_edit("old line", "new line")], ctx=_ctx()
+        )
+    client.release_lock.assert_not_awaited()
+    assert client.write_file.await_count == 1
+
+
+async def test_lock_is_not_touched_without_the_setting(tools, editor_locked, mocker):
+    mocker.patch("nextcloud_mcp_server.server.webdav.cfg_bool", return_value=False)
+    client = editor_locked["client"].webdav
+
+    with pytest.raises(ToolError, match="File is locked"):
+        await tools["nc_webdav_edit_file"].fn(
+            path="/C/Page.md", edits=[_edit("old line", "new line")], ctx=_ctx()
+        )
+    client.get_lock.assert_not_awaited()
+
+
+async def test_missing_file_id_is_reported_as_such(tools, editor_locked):
+    client = editor_locked["client"].webdav
+    client.get_lock.return_value = {**TEXT_LOCK, "file_id": None}
+
+    with pytest.raises(ToolError, match="did not report the file id"):
+        await tools["nc_webdav_edit_file"].fn(
+            path="/C/Page.md", edits=[_edit("old line", "new line")], ctx=_ctx()
+        )
+    client.release_lock.assert_not_awaited()
+    assert client.write_file.await_count == 1
+
+
+async def test_412_without_an_editor_lock_is_a_conflict(tools, editor_locked):
+    """A changed etag with no editor lock on the file is not bypassed."""
+    client = editor_locked["client"].webdav
+    client.get_lock.return_value = None
+    client.write_file.side_effect = [{"status_code": 412}]
+
+    with pytest.raises(ToolError, match="changed by someone else"):
+        await tools["nc_webdav_edit_file"].fn(
+            path="/C/Page.md", edits=[_edit("old line", "new line")], ctx=_ctx()
+        )
+    client.release_lock.assert_not_awaited()
+    assert client.write_file.await_count == 1

@@ -27,7 +27,7 @@ from pydantic import Field
 
 from nextcloud_mcp_server.astrolabe_links import astrolabe_browser_base
 from nextcloud_mcp_server.auth import require_scopes
-from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.config import cfg_bool, get_settings
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.features import documents_installed
 from nextcloud_mcp_server.links import file_url, with_links
@@ -67,6 +67,10 @@ from nextcloud_mcp_server.models.webdav import (
     VersionDiffSide,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
+from nextcloud_mcp_server.server.editor_lock import (
+    content_hash,
+    write_through_editor_lock,
+)
 from nextcloud_mcp_server.server.tag_exclusion import (
     FileAccessPolicy,
     file_access_policy,
@@ -1430,6 +1434,14 @@ def configure_webdav_tools(mcp: MCPServer):
         if the file changed since you read it. Windows line endings (CRLF) and
         a byte-order mark are kept as they are.
 
+        The Nextcloud editor locks a file while it is open, even in preview.
+        If the server sets ``COLLECTIVES_RELEASE_EDITOR_LOCK``, that editor
+        lock is released and the edit is saved, provided the content is still
+        exactly what the edits were applied to. A lock a person set is always
+        respected. With ``if_match``, a file whose etag changed since you read
+        it is still refused, even when only an editor opened it meanwhile:
+        read it again.
+
         Raises ``ToolError`` when the file does not exist, is not a plain UTF-8
         text file, is larger than ``WEBDAV_WRITE_MAX_MB``, carries an excluded
         tag, is locked, changed concurrently, or when an edit cannot be applied.
@@ -1545,12 +1557,32 @@ def configure_webdav_tools(mcp: MCPServer):
             path, updated, content_type, if_match=etag
         )
         status_code = write.get("status_code")
-        if status_code == 412:
-            raise ToolError(
-                f"{path!r} was changed by someone else while it was being "
-                "edited. Nothing was saved. Read it again and retry."
+        changed = (
+            f"{path!r} was changed by someone else while it was being "
+            "edited. Nothing was saved. Read it again and retry."
+        )
+        if status_code in (412, 423) and cfg_bool("COLLECTIVES_RELEASE_EDITOR_LOCK"):
+            # The Text editor locks a file while any view of it is open, and
+            # taking or releasing that lock changes the etag (412). Release
+            # only that lock, and write only if the content is still exactly
+            # what the edits were applied to.
+            write = await write_through_editor_lock(
+                client.webdav,
+                path,
+                updated,
+                content_type,
+                content_hash(original),
+                conflict=changed,
+                locked=(
+                    f"{path!r} is locked by a person or another app. Nothing "
+                    "was saved. Try again later."
+                ),
+                refused_status=status_code,
             )
-        if status_code == 423:
+            status_code = write.get("status_code")
+        elif status_code == 412:
+            raise ToolError(changed)
+        elif status_code == 423:
             raise ToolError(f"{write['message']} ({path!r})")
 
         diff, diff_truncated = unified_diff(before, result.text, path)

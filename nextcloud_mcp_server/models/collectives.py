@@ -263,6 +263,16 @@ class GetPageResponse(BaseResponse):
             "instead of overwriting a change made since this read."
         ),
     )
+    content_hash: str | None = Field(
+        default=None,
+        description=(
+            "SHA-256 (hex) of the page's markdown as read. Pass it with etag "
+            "to collectives_update_page_content, which compares it with the "
+            "current content before writing: Nextcloud can keep a file's etag "
+            "when it is saved twice within one second (nextcloud/server#63994). "
+            "None when the content could not be read."
+        ),
+    )
 
 
 class CreatePageResponse(BaseResponse):
@@ -287,6 +297,14 @@ class UpdatePageContentResponse(BaseResponse):
     etag: str | None = Field(
         default=None,
         description="New version tag of the page's markdown file, for the next update",
+    )
+    content_hash: str | None = Field(
+        default=None,
+        description=(
+            "SHA-256 (hex) of the content as written. Pass it with etag to the "
+            "next collectives_update_page_content to chain updates without "
+            "re-reading."
+        ),
     )
     replacements: int | None = Field(
         default=None, description="Occurrences replaced, when edits were applied"

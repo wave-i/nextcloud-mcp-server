@@ -302,9 +302,19 @@ async def test_collectives_page_content_workflow(
             "page_id": page_id,
             "content": "lost update",
             "etag": "deadbeef-not-the-real-etag",
+            # The current content's hash, so only the etag is wrong.
+            "content_hash": edited["content_hash"],
         },
     )
     assert stale.is_error is True
+
+    # Neither can a replacement without etag and content_hash: no forced
+    # overwrite (Nextcloud can keep an etag across same-second saves).
+    blind = await nc_mcp_client.call_tool(
+        "collectives_update_page_content",
+        {"collective_id": cid, "page_id": page_id, "content": "blind overwrite"},
+    )
+    assert blind.is_error is True
 
     reread = await call(
         "collectives_get_page", {"collective_id": cid, "page_id": page_id}
@@ -318,6 +328,7 @@ async def test_collectives_page_content_workflow(
             "page_id": page_id,
             "content": "Replaced",
             "etag": reread["etag"],
+            "content_hash": reread["content_hash"],
         },
     )
     final = await call(
@@ -631,3 +642,145 @@ async def test_collectives_get_pages_not_found(nc_mcp_client: ClientSession):
     )
     assert result.is_error is True
     logger.info("Non-existent collective correctly returned error")
+
+
+async def test_collectives_replacement_is_refused_when_the_content_hash_is_stale(
+    nc_mcp_client: ClientSession, temporary_collective: dict
+):
+    """A valid etag with a hash of other content changes nothing.
+
+    This is the guard for nextcloud/server#63994: Nextcloud can keep a file's
+    etag across two saves in the same second, so the content is compared too.
+    """
+    cid = temporary_collective["id"]
+    created = json.loads(
+        (
+            await nc_mcp_client.call_tool(
+                "collectives_create_page",
+                {
+                    "collective_id": cid,
+                    "parent_id": temporary_collective["landing_page_id"],
+                    "title": f"Hash Page {uuid.uuid4().hex[:8]}",
+                    "content": "kept\n",
+                },
+            )
+        )
+        .content[0]
+        .text
+    )
+    page_id = created["id"]
+    read = json.loads(
+        (
+            await nc_mcp_client.call_tool(
+                "collectives_get_page", {"collective_id": cid, "page_id": page_id}
+            )
+        )
+        .content[0]
+        .text
+    )
+    assert read["content_hash"] and read["etag"]
+
+    refused = await nc_mcp_client.call_tool(
+        "collectives_update_page_content",
+        {
+            "collective_id": cid,
+            "page_id": page_id,
+            "content": "overwritten\n",
+            "etag": read["etag"],
+            "content_hash": "0" * 64,
+        },
+    )
+    assert refused.is_error is True
+    after = json.loads(
+        (
+            await nc_mcp_client.call_tool(
+                "collectives_get_page", {"collective_id": cid, "page_id": page_id}
+            )
+        )
+        .content[0]
+        .text
+    )
+    assert after["content"] == "kept\n"
+
+
+async def test_collectives_update_writes_through_an_open_editor(
+    nc_mcp_client: ClientSession,
+    nc_client,
+    temporary_collective: dict,
+):
+    """An open editor view must not block collectives_update_page_content.
+
+    Text takes a files_lock lock on a page while any editor view of it is
+    open, preview included, and leaks it when a tab is closed abruptly
+    (nextcloud/text#9042). The integration ``mcp`` service sets
+    COLLECTIVES_RELEASE_EDITOR_LOCK, so the update releases that editor lock,
+    re-checks the content and writes. The session is opened through Text's
+    own API, exactly as the editor does, and deliberately never closed.
+    """
+    cid = temporary_collective["id"]
+    created = json.loads(
+        (
+            await nc_mcp_client.call_tool(
+                "collectives_create_page",
+                {
+                    "collective_id": cid,
+                    "parent_id": temporary_collective["landing_page_id"],
+                    "title": f"Open Page {uuid.uuid4().hex[:8]}",
+                    "content": "# Open\n\nleft open\n",
+                },
+            )
+        )
+        .content[0]
+        .text
+    )
+    page_id = created["id"]
+    page = json.loads(
+        (
+            await nc_mcp_client.call_tool(
+                "collectives_get_page", {"collective_id": cid, "page_id": page_id}
+            )
+        )
+        .content[0]
+        .text
+    )
+    info = page["page"]
+    path = "/".join(
+        p.strip("/")
+        for p in (info["collectivePath"], info.get("filePath") or "", info["fileName"])
+        if p
+    )
+
+    # A Collectives page ID is its file ID, which Text's session API takes.
+    opened = await nc_client.webdav._make_request(
+        "PUT",
+        f"/apps/text/session/{page_id}/create",
+        json={"fileId": page_id},
+        headers={"OCS-APIRequest": "true", "Accept": "application/json"},
+    )
+    assert opened.status_code == 200
+    lock = await nc_client.webdav.get_lock(path)
+    assert lock is not None and lock["editor"] == "text", lock
+
+    new_content = "# Open\n\nwritten while open\n"
+    update = await nc_mcp_client.call_tool(
+        "collectives_update_page_content",
+        {
+            "collective_id": cid,
+            "page_id": page_id,
+            "content": new_content,
+            "etag": page["etag"],
+            "content_hash": page["content_hash"],
+        },
+    )
+    assert update.is_error is False, update.content
+
+    after = json.loads(
+        (
+            await nc_mcp_client.call_tool(
+                "collectives_get_page", {"collective_id": cid, "page_id": page_id}
+            )
+        )
+        .content[0]
+        .text
+    )
+    assert after["content"] == new_content
