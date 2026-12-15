@@ -1,6 +1,7 @@
 """MCP tool definitions for Nextcloud Collectives app."""
 
 import logging
+import re
 from typing import TYPE_CHECKING, Annotated, NoReturn
 
 from httpx2 import HTTPStatusError
@@ -13,7 +14,7 @@ from nextcloud_client.webdav import normalize_etag
 from pydantic import Field, ValidationError
 
 from nextcloud_mcp_server.auth import require_scopes
-from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.config import cfg_bool, get_settings
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.collectives import (
@@ -41,6 +42,10 @@ from nextcloud_mcp_server.models.collectives import (
 )
 from nextcloud_mcp_server.models.webdav import FileEdit
 from nextcloud_mcp_server.observability.metrics import instrument_tool
+from nextcloud_mcp_server.server.editor_lock import (
+    content_hash as _content_hash,
+)
+from nextcloud_mcp_server.server.editor_lock import write_through_editor_lock
 from nextcloud_mcp_server.server.tag_exclusion import (
     FileAccessPolicy,
     configured_page_access_policy,
@@ -51,6 +56,14 @@ if TYPE_CHECKING:
     from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
+
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+_PAGE_CHANGED = (
+    "The page was changed by someone else since it was read, so nothing "
+    "was saved. Read it again with collectives_get_page and retry with "
+    "its etag and content_hash."
+)
 
 
 def _raise_collectives_error(e: OCSError | HTTPStatusError) -> NoReturn:
@@ -225,28 +238,56 @@ def _encode_page(content: str) -> bytes:
 
 
 async def _write_page(
-    client: "NextcloudClient", path: str, content: str, if_match: str
+    client: "NextcloudClient",
+    path: str,
+    content: str,
+    if_match: str,
+    *,
+    base_hash: str | None = None,
+    file_id: int | None = None,
 ) -> tuple[str | None, int]:
     """PUT ``content`` to a page file guarded by ``if_match``; return (etag, size).
 
     The caller has already run :func:`_check_page_access` on ``path``.
+
+    ``base_hash`` is the hash of the content the new text was computed on.
+    With it and ``COLLECTIVES_RELEASE_EDITOR_LOCK``, a 423 (the Text editor
+    holds the page) or a 412 (taking that lock changed the etag) releases
+    only the Text editor's lock, and writes if the content is still exactly
+    that (:func:`write_through_editor_lock`).
     """
     data = _encode_page(content)
     write = await client.webdav.write_file(
         path, data, "text/markdown", if_match=if_match
     )
     status_code = write.get("status_code")
+    if (
+        status_code in (412, 423)
+        and base_hash is not None
+        and cfg_bool("COLLECTIVES_RELEASE_EDITOR_LOCK")
+    ):
+        write = await write_through_editor_lock(
+            client.webdav,
+            path,
+            data,
+            "text/markdown",
+            base_hash,
+            conflict=_PAGE_CHANGED,
+            locked=(
+                f"The page file {path!r} is locked by a person or another app. "
+                "Nothing was saved. Try again later."
+            ),
+            refused_status=status_code,
+            file_id=file_id,
+        )
+        status_code = write.get("status_code")
     if status_code == 412:
         if if_match == "*":
             # A force-overwrite fails only when the file is gone.
             raise ToolError(
                 f"The page file {path!r} no longer exists. Nothing was saved."
             )
-        raise ToolError(
-            "The page was changed by someone else since it was read, so nothing "
-            "was saved. Read it again with collectives_get_page and retry with "
-            "its etag."
-        )
+        raise ToolError(_PAGE_CHANGED)
     if status_code == 423:
         raise ToolError(f"{write['message']} (page file {path!r})")
     return write.get("etag"), len(data)
@@ -314,7 +355,7 @@ def configure_collectives_tools(mcp: MCPServer):
         """Get a page's metadata and markdown content from a Nextcloud Collective.
 
         To change the content, use collectives_update_page_content and pass
-        it the ``etag`` returned here.
+        it the ``etag`` and ``content_hash`` returned here.
 
         A page tagged with a name from EXCLUDED_TAGS is refused with "Access
         denied", and with ALLOWED_TAGS set a page carrying none of its names
@@ -337,11 +378,16 @@ def configure_collectives_tools(mcp: MCPServer):
 
         content = None
         etag = None
+        content_hash = None
         if webdav_path:
             try:
                 file_bytes, _, etag = await client.webdav.read_file(webdav_path)
                 content = file_bytes.decode("utf-8")
+                content_hash = _content_hash(file_bytes)
             except (HTTPStatusError, OSError, UnicodeDecodeError) as e:
+                # An etag without the content it identifies would invite a
+                # write based on content the caller never saw.
+                etag = None
                 logger.warning(
                     "Failed to read page content via WebDAV: %s: %s",
                     webdav_path,
@@ -349,7 +395,11 @@ def configure_collectives_tools(mcp: MCPServer):
                 )
 
         return GetPageResponse(
-            page=page, content=content, etag=etag, collective_id=collective_id
+            page=page,
+            content=content,
+            etag=etag,
+            content_hash=content_hash,
+            collective_id=collective_id,
         )
 
     @mcp.tool(
@@ -719,6 +769,7 @@ def configure_collectives_tools(mcp: MCPServer):
             list[FileEdit] | None, Field(min_length=1, max_length=100)
         ] = None,
         etag: str | None = None,
+        content_hash: str | None = None,
     ) -> UpdatePageContentResponse:
         """Write the markdown content of a Collectives page.
 
@@ -729,12 +780,22 @@ def configure_collectives_tools(mcp: MCPServer):
           once, unless ``replace_all``) with ``new_string``. Edits apply in
           order and are saved together. If any cannot be applied, nothing is
           saved. Prefer this for changing an existing page.
-        - ``content``: replace the whole page.
+        - ``content``: replace the whole page. Needs ``etag`` and
+          ``content_hash`` from collectives_get_page (or from the previous
+          update): the write is refused, rather than overwriting, if the page
+          changed since you read it. There is no forced overwrite.
 
-        Pass ``etag`` from collectives_get_page so the write fails, rather
-        than overwriting, if the page changed since you read it. Without it,
-        ``content`` overwrites the page whatever it holds now. Edits are
-        always guarded against a change made while they are applied.
+        Edits are always guarded against a change made while they are
+        applied. Pass ``etag`` (and ``content_hash``) to also refuse them if
+        the page changed since you read it.
+
+        The Nextcloud editor locks a page while it is open, even in preview.
+        If the server sets ``COLLECTIVES_RELEASE_EDITOR_LOCK``, that editor
+        lock is released and the page written, provided its content is still
+        exactly what the change was based on. An open preview then shows the
+        new content. Someone typing at that moment is asked which version to
+        keep, and the other stays in the version history. A lock a person set
+        is always respected.
 
         Args:
             collective_id: ID of the collective
@@ -743,12 +804,29 @@ def configure_collectives_tools(mcp: MCPServer):
             edits: Replacements, each with ``old_string``, ``new_string`` and
                 optionally ``replace_all``
             etag: Etag from collectives_get_page
+            content_hash: content_hash from collectives_get_page
         """
         if (content is None) == (edits is None):
             raise ToolError("Give exactly one of content or edits.")
         if etag is not None and not etag.strip():
             # A blank etag must not quietly become the unguarded force-overwrite.
             raise ToolError("etag is empty. Pass the etag from collectives_get_page.")
+        expected_hash = None
+        if content_hash is not None:
+            expected_hash = content_hash.strip().lower()
+            if not _SHA256_HEX.fullmatch(expected_hash):
+                raise ToolError(
+                    "content_hash must be the 64-character content_hash "
+                    "returned by collectives_get_page."
+                )
+        if content is not None and (etag is None or expected_hash is None):
+            # The etag alone misses a save within the same second as the
+            # previous one (nextcloud/server#63994), and without it a
+            # replacement would overwrite whatever the page holds now.
+            raise ToolError(
+                "Replacing the whole page needs the etag and content_hash from "
+                "collectives_get_page. Read the page first."
+            )
         client = await get_client(ctx)
         try:
             raw = await client.collectives.get_page(collective_id, page_id)
@@ -765,10 +843,23 @@ def configure_collectives_tools(mcp: MCPServer):
 
         replacements = None
         if edits is None:
-            # shortcut: no etag means force-overwrite, the caller opts into the guard.
-            if_match = etag or "*"
             assert content is not None  # exactly one of content/edits, checked above
-            new_text = content
+            assert etag is not None and expected_hash is not None  # checked above
+            _encode_page(content)  # refuse an oversize page before reading
+            try:
+                current_bytes, _, _ = await client.webdav.read_file(path)
+            except HTTPStatusError as e:
+                raise ToolError(
+                    f"Could not read page {page_id}'s file to check it: HTTP "
+                    f"{e.response.status_code}. Nothing was changed."
+                ) from e
+            # The etag alone misses an edit saved within the same second as
+            # the previous write (nextcloud/server#63994), so compare the
+            # content too. A write landing between this read and the PUT is
+            # still caught by If-Match unless it falls in that same second.
+            if _content_hash(current_bytes) != expected_hash:
+                raise ToolError(_PAGE_CHANGED)
+            if_match, new_text, base_hash = etag, content, expected_hash
         else:
             try:
                 file_bytes, _, current = await client.webdav.read_file(path)
@@ -783,7 +874,10 @@ def configure_collectives_tools(mcp: MCPServer):
                     "cannot be protected against concurrent changes. Read the "
                     "page and replace it with content instead."
                 )
-            if etag is not None and normalize_etag(etag) != current:
+            base_hash = _content_hash(file_bytes)
+            if (etag is not None and normalize_etag(etag) != current) or (
+                expected_hash is not None and base_hash != expected_hash
+            ):
                 raise ToolError(
                     "The page has changed since you read it. Read it again and "
                     "base the edit on the current content."
@@ -805,11 +899,14 @@ def configure_collectives_tools(mcp: MCPServer):
                 raise ToolError(f"{e} Nothing was changed.") from e
             if_match, new_text, replacements = current, result.text, result.replacements
 
-        new_etag, size = await _write_page(client, path, new_text, if_match)
+        new_etag, size = await _write_page(
+            client, path, new_text, if_match, base_hash=base_hash, file_id=page_id
+        )
         return UpdatePageContentResponse(
             id=page_id,
             collective_id=collective_id,
             etag=new_etag,
+            content_hash=_content_hash(new_text.encode("utf-8")),
             replacements=replacements,
             size=size,
         )

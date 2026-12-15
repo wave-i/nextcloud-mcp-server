@@ -683,7 +683,12 @@ async def test_update_page_content_refuses_a_page_with_an_excluded_collectives_t
 
     with pytest.raises(ToolError, match="excluded tag"):
         await tools["collectives_update_page_content"](
-            ctx=CTX, collective_id=4, page_id=PAGE_ID, content="new"
+            ctx=CTX,
+            collective_id=4,
+            page_id=PAGE_ID,
+            content="new",
+            etag="e1",
+            content_hash="0" * 64,
         )
 
     client.webdav.write_file.assert_not_awaited()

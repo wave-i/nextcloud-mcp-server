@@ -296,3 +296,38 @@ async def test_grep_missing_file_is_an_error(nc_mcp_client):
     )
 
     assert "File not found" in text
+
+
+async def test_edit_writes_through_an_open_editor(nc_mcp_client, nc_client, text_file):
+    """An open Text editor view must not block nc_webdav_edit_file.
+
+    Text locks a Markdown file while any editor view of it is open and leaks
+    the lock when a tab is closed abruptly (nextcloud/text#9042). The
+    integration ``mcp`` service sets COLLECTIVES_RELEASE_EDITOR_LOCK, so the
+    edit releases that editor lock, re-checks the content and writes. The
+    session is opened through Text's own API and deliberately never closed.
+    """
+    path = await text_file(b"# Open\n\n- left open\n")
+    file_id = int(await nc_client.webdav.get_fileid(path))
+
+    opened = await nc_client.webdav._make_request(
+        "PUT",
+        f"/apps/text/session/{file_id}/create",
+        json={"fileId": file_id},
+        headers={"OCS-APIRequest": "true", "Accept": "application/json"},
+    )
+    assert opened.status_code == 200
+    lock = await nc_client.webdav.get_lock(path)
+    assert lock is not None and lock["editor"] == "text", lock
+
+    _payload(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_edit_file",
+            {
+                "path": path,
+                "edits": [{"old_string": "left open", "new_string": "edited"}],
+            },
+        )
+    )
+
+    assert await _content(nc_client, path) == b"# Open\n\n- edited\n"
