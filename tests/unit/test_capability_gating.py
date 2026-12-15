@@ -14,7 +14,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock
 
 import pytest
-from httpx import HTTPStatusError, Request, Response
+from httpx2 import HTTPStatusError, Request, Response
 from mcp.server.mcpserver.exceptions import ToolError
 from packaging.version import InvalidVersion
 
