@@ -18,7 +18,8 @@ not destructive, but they reach people outside the user's own account.
 
 Useful for deployments that hand an agent broad write access but want deletes
 to stay a human action. Off by default. The switch fails closed: a value that
-is neither a recognised true nor a recognised false spelling stops start-up
+is neither a recognised true nor a recognised false spelling (empty counts as
+neither) stops start-up
 (``check_destructive_switch``), and if one appears later it counts as on, so a
 typo cannot silently re-enable deletes.
 """
@@ -61,6 +62,10 @@ def _read_switch() -> bool | None:
     if value is None:
         return False
     word = str(value).strip().lower()
+    if word == "":
+        # Elsewhere an empty flag means off. Here it is too easy to leave
+        # behind by mistake, so it counts as unknown.
+        return None
     if word in _TRUE:
         return True
     if word in _FALSE:
@@ -96,7 +101,7 @@ def destructive_tools_disabled() -> bool:
 def _log_unrecognised(value: str) -> None:
     """Log once per value: the switch is read on every request."""
     logger.error(
-        "Unrecognised %s=%s; treating it as on (deletes and forced overwrites "
+        "Unrecognised %s=%s; treating it as on (deletes, forced overwrites, sending and sharing "
         "are refused). Set it to true or false.",
         _KEY,
         value,
