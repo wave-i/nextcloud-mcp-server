@@ -97,3 +97,262 @@ async def test_env_spellings_turn_it_on(set_flag, value):
     names = {tool.name for tool in await _server().list_tools()}
 
     assert "nc_notes_delete_note" not in names
+
+
+def _overwrite_server() -> NextcloudMCPServer:
+    """Stand-ins with the real names and the overwrite arguments."""
+    mcp = NextcloudMCPServer("test")
+
+    @mcp.tool()
+    async def nc_webdav_write_file(path: str, if_match: str | None = None) -> str:
+        return "written"
+
+    @mcp.tool()
+    async def nc_webdav_move_resource(
+        source_path: str,
+        destination_path: str,
+        overwrite: bool = False,
+        if_destination_match: str | None = None,
+    ) -> str:
+        return "moved"
+
+    @mcp.tool()
+    async def nc_webdav_copy_resource(
+        source_path: str,
+        destination_path: str,
+        overwrite: bool = False,
+        if_destination_match: str | None = None,
+    ) -> str:
+        return "copied"
+
+    return mcp
+
+
+_FORCED = [
+    ("nc_webdav_write_file", {"path": "a.md", "if_match": "*"}),
+    ("nc_webdav_write_file", {"path": "a.md", "if_match": ' "*" '}),
+    ("nc_webdav_write_file", {"path": "a.md", "if_match": "W/*"}),
+    (
+        "nc_webdav_move_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": True},
+    ),
+    (
+        "nc_webdav_move_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": "yes"},
+    ),
+    (
+        "nc_webdav_move_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": 1},
+    ),
+    (
+        "nc_webdav_move_resource",
+        {
+            "source_path": "a",
+            "destination_path": "b",
+            "overwrite": True,
+            "if_destination_match": "",
+        },
+    ),
+    (
+        "nc_webdav_copy_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": True},
+    ),
+    (
+        "nc_webdav_copy_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": "on"},
+    ),
+]
+
+_GUARDED = [
+    ("nc_webdav_write_file", {"path": "a.md"}),
+    ("nc_webdav_write_file", {"path": "a.md", "if_match": '"abc123"'}),
+    ("nc_webdav_move_resource", {"source_path": "a", "destination_path": "b"}),
+    (
+        "nc_webdav_move_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": False},
+    ),
+    (
+        "nc_webdav_move_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": "false"},
+    ),
+    (
+        "nc_webdav_move_resource",
+        {
+            "source_path": "a",
+            "destination_path": "b",
+            "overwrite": True,
+            "if_destination_match": '"abc"',
+        },
+    ),
+    (
+        "nc_webdav_copy_resource",
+        {"source_path": "a", "destination_path": "b", "overwrite": 0},
+    ),
+    (
+        "nc_webdav_copy_resource",
+        {
+            "source_path": "a",
+            "destination_path": "b",
+            "overwrite": True,
+            "if_destination_match": '"abc"',
+        },
+    ),
+]
+
+
+@pytest.mark.parametrize(("name", "arguments"), _FORCED)
+async def test_on_refuses_forced_overwrites(set_flag, name, arguments):
+    set_flag(True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await _overwrite_server().call_tool(name, arguments)
+
+    assert "MCP_DISABLE_DESTRUCTIVE_TOOLS" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(("name", "arguments"), _GUARDED)
+async def test_on_runs_version_checked_writes(set_flag, name, arguments):
+    set_flag(True)
+
+    result = await _overwrite_server().call_tool(name, arguments)
+
+    assert not result.is_error
+
+
+@pytest.mark.parametrize(("name", "arguments"), _FORCED)
+async def test_off_leaves_forced_overwrites_alone(name, arguments):
+    result = await _overwrite_server().call_tool(name, arguments)
+
+    assert not result.is_error
+
+
+@pytest.mark.parametrize("value", ["ture", "enabled", "2", "true!"])
+async def test_unrecognised_value_fails_closed(set_flag, value):
+    set_flag(value)
+
+    names = {tool.name for tool in await _server().list_tools()}
+
+    assert "nc_notes_delete_note" not in names
+    with pytest.raises(ToolError):
+        await _overwrite_server().call_tool(
+            "nc_webdav_write_file", {"path": "a.md", "if_match": "*"}
+        )
+
+
+@pytest.mark.parametrize("value", ["false", "0", "off", False])
+async def test_recognised_false_spellings_keep_it_off(set_flag, value):
+    set_flag(value)
+
+    names = {tool.name for tool in await _server().list_tools()}
+
+    assert "nc_notes_delete_note" in names
+
+
+_SENDING = sorted(
+    {
+        "nc_mail_send_message",
+        "nc_share_create",
+        "nc_share_create_public_link",
+        "nc_share_update",
+    }
+)
+
+
+def _sending_server() -> NextcloudMCPServer:
+    """Stand-ins with the real names of the sending tools, plus one read."""
+    mcp = NextcloudMCPServer("test")
+    for name in _SENDING:
+
+        async def _tool() -> str:
+            return "sent"
+
+        mcp.add_tool(_tool, name=name)
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+    async def nc_share_list() -> str:
+        return "shares"
+
+    return mcp
+
+
+def test_sending_list_matches_the_module():
+    from nextcloud_mcp_server.destructive_tools import SENDING_TOOLS
+
+    assert sorted(SENDING_TOOLS) == _SENDING
+
+
+def test_sending_tools_exist_under_these_names():
+    """A renamed tool would silently slip past the switch."""
+    from pathlib import Path
+
+    import nextcloud_mcp_server
+
+    source = "\n".join(
+        path.read_text()
+        for path in Path(nextcloud_mcp_server.__file__).parent.rglob("*.py")
+    )
+    for name in _SENDING:
+        assert f"async def {name}(" in source, name
+
+
+async def test_off_lists_sending_tools():
+    names = {tool.name for tool in await _sending_server().list_tools()}
+
+    assert set(_SENDING) <= names
+
+
+async def test_on_hides_sending_tools(set_flag):
+    set_flag(True)
+
+    names = {tool.name for tool in await _sending_server().list_tools()}
+
+    assert names == {"nc_share_list"}
+
+
+@pytest.mark.parametrize("name", _SENDING)
+async def test_on_refuses_each_sending_tool(set_flag, name):
+    set_flag(True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await _sending_server().call_tool(name, {})
+
+    assert "MCP_DISABLE_DESTRUCTIVE_TOOLS" in str(exc_info.value)
+
+
+async def test_on_still_runs_share_list(set_flag):
+    set_flag(True)
+
+    result = await _sending_server().call_tool("nc_share_list", {})
+
+    assert not result.is_error
+
+
+@pytest.mark.parametrize("value", ["ture", "enabled", "2", "true!"])
+def test_unknown_value_stops_start_up(set_flag, value):
+    from nextcloud_mcp_server.destructive_tools import check_destructive_switch
+
+    set_flag(value)
+
+    with pytest.raises(RuntimeError, match="MCP_DISABLE_DESTRUCTIVE_TOOLS"):
+        check_destructive_switch()
+
+
+@pytest.mark.parametrize("value", ["true", "false", "1", "0", "off", True, False])
+def test_known_value_starts(set_flag, value):
+    from nextcloud_mcp_server.destructive_tools import check_destructive_switch
+
+    set_flag(value)
+
+    check_destructive_switch()
+
+
+def test_start_up_runs_the_check():
+    """Both entry points call it after the last tool registration."""
+    from pathlib import Path
+
+    import nextcloud_mcp_server
+
+    root = Path(nextcloud_mcp_server.__file__).parent
+    for module in ("app.py", "stdio.py"):
+        text = (root / module).read_text()
+        assert "    check_destructive_switch()\n" in text, module

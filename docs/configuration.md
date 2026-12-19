@@ -1940,6 +1940,28 @@ operations, such as moving to trash, restoring or removing a tag, are not marked
 destructive and stay available. Useful when an agent gets broad write access but
 deletes should remain a human action. Off by default.
 
+The switch also refuses the forced overwrites, which replace a file without
+checking which version they replace:
+
+- `nc_webdav_write_file` with `if_match="*"`;
+- `nc_webdav_move_resource` and `nc_webdav_copy_resource` with `overwrite=True`
+  but no `if_destination_match`.
+
+The version-checked forms stay available: a write with the etag from an earlier
+read, and a move or copy with the destination's etag as `if_destination_match`.
+
+It also hides and refuses the tools that act towards other people in the
+user's name: `nc_mail_send_message`, `nc_share_create`,
+`nc_share_create_public_link` and `nc_share_update`. They are not destructive,
+but they send mail or open data to someone else. Other sending tools, such as
+`talk_send_message`, stay available; name them in `MCP_DISABLED_TOOLS` to
+remove them (see "Disabling Individual Tools").
+
+The switch fails closed. A value that is neither a recognised true spelling
+(`true`, `1`, `yes`, `on`) nor a recognised false spelling (`false`, `0`, `no`,
+`off`, empty) stops the server at start-up with an error. A value that changes
+to an unrecognised one later counts as on.
+
 ## Writing Collectives Pages That Are Open in the Editor (Optional)
 
 Nextcloud's Text editor locks a page's file (a `files_lock` app lock owned by

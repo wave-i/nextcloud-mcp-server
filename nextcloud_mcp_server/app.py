@@ -105,6 +105,7 @@ from nextcloud_mcp_server.config_validators import (
     get_mode_summary,
     validate_configuration,
 )
+from nextcloud_mcp_server.destructive_tools import check_destructive_switch
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 from nextcloud_mcp_server.features import semantic_installed
 from nextcloud_mcp_server.http import nextcloud_client_from_env, nextcloud_httpx_client
@@ -2090,6 +2091,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     # scopes_supported.
     remove_disabled_tools(mcp, settings.mcp_disabled_tools)
     log_allowlist_mode()
+    check_destructive_switch()
 
     # Override list_tools to filter based on user's token scopes (OAuth mode only)
     if oauth_enabled:
