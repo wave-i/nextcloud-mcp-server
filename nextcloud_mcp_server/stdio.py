@@ -20,6 +20,7 @@ from nextcloud_client import NextcloudClient
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.config_validators import AuthMode, validate_configuration
 from nextcloud_mcp_server.context import BasicAuthLifespanContext
+from nextcloud_mcp_server.destructive_tools import check_destructive_switch
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 from nextcloud_mcp_server.http import nextcloud_client_from_env
 from nextcloud_mcp_server.observability.metrics import instrument_call_tool_outcomes
@@ -109,6 +110,7 @@ def get_stdio_mcp(enabled_apps: list[str] | None = None) -> MCPServer:
     # After the last registration, as in app.py.
     remove_disabled_tools(mcp, settings.mcp_disabled_tools)
     log_allowlist_mode()
+    check_destructive_switch()
 
     # Mirrors app.py: the per-tool-call log line, the client-fleet metrics and
     # the delivery-outcome counter all hang off this wrapper, so the stdio
