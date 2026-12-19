@@ -436,3 +436,117 @@ async def test_off_allows_attendees(name):
     result = await _calendar_server().call_tool(name, {"attendees": "a@example.org"})
 
     assert not result.is_error
+
+
+def _multi_action_server() -> NextcloudMCPServer:
+    """Stand-ins with the real names and dispatch arguments."""
+    mcp = NextcloudMCPServer("test")
+
+    @mcp.tool()
+    async def nc_calendar_bulk_operations(operation: str) -> str:
+        return operation
+
+    @mcp.tool()
+    async def nc_calendar_manage_calendar(action: str) -> str:
+        return action
+
+    return mcp
+
+
+_MULTI_REFUSED = [
+    ("nc_calendar_bulk_operations", {"operation": "delete"}),
+    ("nc_calendar_bulk_operations", {"operation": "move"}),
+    ("nc_calendar_bulk_operations", {"operation": "Delete"}),
+    ("nc_calendar_bulk_operations", {"operation": " delete"}),
+    ("nc_calendar_manage_calendar", {"action": "delete"}),
+    ("nc_calendar_manage_calendar", {"action": "DELETE"}),
+]
+
+_MULTI_ALLOWED = [
+    ("nc_calendar_bulk_operations", {"operation": "update"}),
+    ("nc_calendar_manage_calendar", {"action": "list"}),
+    ("nc_calendar_manage_calendar", {"action": "create"}),
+    ("nc_calendar_manage_calendar", {"action": "update"}),
+]
+
+
+@pytest.mark.parametrize(("name", "arguments"), _MULTI_REFUSED)
+async def test_on_refuses_calendar_deletes_in_multi_action_tools(
+    set_flag, name, arguments
+):
+    set_flag(True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await _multi_action_server().call_tool(name, arguments)
+
+    assert "MCP_DISABLE_DESTRUCTIVE_TOOLS" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(("name", "arguments"), _MULTI_ALLOWED)
+async def test_on_runs_the_safe_calendar_actions(set_flag, name, arguments):
+    set_flag(True)
+
+    result = await _multi_action_server().call_tool(name, arguments)
+
+    assert not result.is_error
+
+
+@pytest.mark.parametrize(("name", "arguments"), _MULTI_REFUSED)
+async def test_off_leaves_multi_action_tools_alone(name, arguments):
+    result = await _multi_action_server().call_tool(name, arguments)
+
+    assert not result.is_error
+
+
+def test_multi_action_tools_still_dispatch_on_these_names():
+    """If upstream renames the argument or the delete branch, this must fail."""
+    from pathlib import Path
+
+    import nextcloud_mcp_server
+
+    source = (
+        Path(nextcloud_mcp_server.__file__).parent / "server" / "calendar.py"
+    ).read_text()
+    assert "async def nc_calendar_bulk_operations(\n        operation: str," in source
+    assert 'if operation == "delete":' in source
+    assert 'elif operation == "move":' in source
+    assert "async def nc_calendar_manage_calendar(\n        action: str," in source
+    assert 'elif action == "delete":' in source
+
+
+@pytest.fixture
+def env_flag(monkeypatch):
+    """Set the switch through the environment, as on a server."""
+
+    def _apply(value: str) -> None:
+        monkeypatch.setenv(_KEY, value)
+        _reload_config()
+
+    yield _apply
+    monkeypatch.delenv(_KEY, raising=False)
+    _reload_config()
+
+
+def test_empty_env_value_reaches_the_switch_as_empty(env_flag):
+    """dynaconf must hand over "" for KEY=, not None: None would mean off."""
+    from nextcloud_mcp_server.config import cfg
+    from nextcloud_mcp_server.destructive_tools import check_destructive_switch
+
+    env_flag("")
+
+    assert cfg(_KEY, False) == ""
+    with pytest.raises(RuntimeError, match=_KEY):
+        check_destructive_switch()
+
+
+@pytest.mark.parametrize(("value", "on"), [("true", True), ("false", False)])
+def test_env_values_reach_the_switch(env_flag, value, on):
+    from nextcloud_mcp_server.destructive_tools import (
+        check_destructive_switch,
+        destructive_tools_disabled,
+    )
+
+    env_flag(value)
+
+    check_destructive_switch()
+    assert destructive_tools_disabled() is on

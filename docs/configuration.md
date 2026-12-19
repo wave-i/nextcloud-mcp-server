@@ -1967,6 +1967,12 @@ a cancellation; that is Nextcloud's scheduling, not a tool argument. To remove
 further tools, name them in `MCP_DISABLED_TOOLS` (see "Disabling Individual
 Tools").
 
+Two calendar tools combine several actions and carry no `destructive_hint`.
+With the switch on, `nc_calendar_bulk_operations` runs only
+`operation="update"` (`delete` removes events, `move` deletes and re-creates
+them), and `nc_calendar_manage_calendar` runs only `list`, `create` and
+`update` (`delete` removes a whole calendar).
+
 Deliberately not covered, because they reach no one outside the account or no
 arbitrary address:
 
