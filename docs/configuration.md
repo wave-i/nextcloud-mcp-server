@@ -1951,11 +1951,29 @@ The version-checked forms stay available: a write with the etag from an earlier
 read, and a move or copy with the destination's etag as `if_destination_match`.
 
 It also hides and refuses the tools that act towards other people in the
-user's name: `nc_mail_send_message`, `nc_share_create`,
-`nc_share_create_public_link` and `nc_share_update`. They are not destructive,
-but they send mail or open data to someone else. Other sending tools, such as
-`talk_send_message`, stay available; name them in `MCP_DISABLED_TOOLS` to
-remove them (see "Disabling Individual Tools").
+user's name, or make Nextcloud fetch an address the agent chooses:
+
+- mail: `nc_mail_send_message` (saving a draft stays available);
+- shares: `nc_share_create`, `nc_share_create_public_link`, `nc_share_update`;
+- Talk: `talk_send_message`, `talk_create_conversation`,
+  `talk_add_participant`, `talk_react`;
+- Cookbook: `nc_cookbook_import_recipe`.
+
+`nc_calendar_create_event`, `nc_calendar_update_event` and
+`nc_calendar_create_meeting` stay available, but a call that names attendees is
+refused, because Nextcloud mails each attendee an invitation. Changing or
+deleting an event that already has attendees can still send them an update or
+a cancellation; that is Nextcloud's scheduling, not a tool argument. To remove
+further tools, name them in `MCP_DISABLED_TOOLS` (see "Disabling Individual
+Tools").
+
+Deliberately not covered, because they reach no one outside the account or no
+arbitrary address:
+
+- `nc_lucarne_subscribe_channel`: the URL must be a YouTube channel;
+- `deck_assign_user_to_card`: notifies a user of the same Nextcloud only;
+- `reminder_email` on calendar events: the reminder goes to the event's owner;
+- `nc_mail_save_draft`: saves a draft and sends nothing.
 
 The switch fails closed. A value that is neither a recognised true spelling
 (`true`, `1`, `yes`, `on`) nor a recognised false spelling (`false`, `0`, `no`,

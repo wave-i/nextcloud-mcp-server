@@ -32,8 +32,8 @@ from nextcloud_mcp_server.capabilities import (
 )
 from nextcloud_mcp_server.destructive_tools import (
     hide_destructive_tools,
+    refuse_blocked_call,
     refuse_destructive_tool,
-    refuse_forced_overwrite,
 )
 from nextcloud_mcp_server.request_context import (
     reset_request_context,
@@ -289,7 +289,7 @@ class NextcloudMCPServer(MCPServer):
         # Before the capability gate, so a rejected call never reaches Nextcloud.
         self._reject_unknown_arguments(name, arguments)
         refuse_destructive_tool(self, name)
-        refuse_forced_overwrite(name, arguments)
+        refuse_blocked_call(name, arguments)
         await enforce_capability(self, name)
         # The three clauses below are ordered by the SDK's hierarchy, and the
         # order is load-bearing: ``UnexpectedToolError`` subclasses ``ToolError``

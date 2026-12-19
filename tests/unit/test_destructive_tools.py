@@ -254,6 +254,11 @@ _SENDING = sorted(
         "nc_share_create",
         "nc_share_create_public_link",
         "nc_share_update",
+        "talk_send_message",
+        "talk_create_conversation",
+        "talk_add_participant",
+        "talk_react",
+        "nc_cookbook_import_recipe",
     }
 )
 
@@ -356,3 +361,78 @@ def test_start_up_runs_the_check():
     for module in ("app.py", "stdio.py"):
         text = (root / module).read_text()
         assert "    check_destructive_switch()\n" in text, module
+
+
+_ATTENDEE_TOOLS = sorted(
+    {
+        "nc_calendar_create_event",
+        "nc_calendar_update_event",
+        "nc_calendar_create_meeting",
+    }
+)
+
+
+def _calendar_server() -> NextcloudMCPServer:
+    """Stand-ins with the real names and an attendees argument."""
+    mcp = NextcloudMCPServer("test")
+    for name in _ATTENDEE_TOOLS:
+
+        async def _tool(title: str = "", attendees: str | None = None) -> str:
+            return "saved"
+
+        mcp.add_tool(_tool, name=name)
+    return mcp
+
+
+def test_attendee_list_matches_the_module():
+    from nextcloud_mcp_server.destructive_tools import ATTENDEE_TOOLS
+
+    assert sorted(ATTENDEE_TOOLS) == _ATTENDEE_TOOLS
+
+
+def test_attendee_tools_exist_and_take_attendees():
+    import re
+    from pathlib import Path
+
+    import nextcloud_mcp_server
+
+    source = (
+        Path(nextcloud_mcp_server.__file__).parent / "server" / "calendar.py"
+    ).read_text()
+    for name in _ATTENDEE_TOOLS:
+        match = re.search(rf"async def {name}\((.*?)\)\s*(?:->[^:]*)?:", source, re.S)
+        assert match, name
+        assert re.search(r"\battendees\s*:", match.group(1)), name
+
+
+@pytest.mark.parametrize("name", _ATTENDEE_TOOLS)
+@pytest.mark.parametrize("attendees", ["a@example.org", " b@example.org, ", ["x"]])
+async def test_on_refuses_attendees(set_flag, name, attendees):
+    set_flag(True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await _calendar_server().call_tool(name, {"title": "t", "attendees": attendees})
+
+    assert "MCP_DISABLE_DESTRUCTIVE_TOOLS" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("name", _ATTENDEE_TOOLS)
+@pytest.mark.parametrize(
+    "arguments",
+    [{"title": "t"}, {"attendees": ""}, {"attendees": " , "}, {"attendees": None}],
+)
+async def test_on_allows_events_without_attendees(set_flag, name, arguments):
+    set_flag(True)
+
+    names = {tool.name for tool in await _calendar_server().list_tools()}
+    result = await _calendar_server().call_tool(name, arguments)
+
+    assert name in names
+    assert not result.is_error
+
+
+@pytest.mark.parametrize("name", _ATTENDEE_TOOLS)
+async def test_off_allows_attendees(name):
+    result = await _calendar_server().call_tool(name, {"attendees": "a@example.org"})
+
+    assert not result.is_error

@@ -12,9 +12,12 @@ checking which version it replaces: ``nc_webdav_write_file`` with
 with ``overwrite=True`` but no ``if_destination_match``. The etag-guarded forms
 stay available, so an agent can still change a file it has read.
 
-It also hides and refuses the tools that send or share on the user's behalf
-(``SENDING_TOOLS``): sending mail, and creating or widening shares. They are
-not destructive, but they reach people outside the user's own account.
+It also hides and refuses the tools that act towards other people in the
+user's name (``SENDING_TOOLS``): sending mail, creating or widening shares,
+sending in Talk, and importing a recipe from a URL (Nextcloud fetches any
+address it is given). They are not destructive, but they reach outside the
+user's own account. Calendar events stay available, but a call that names
+attendees is refused, because Nextcloud mails them an invitation.
 
 Useful for deployments that hand an agent broad write access but want deletes
 to stay a human action. Off by default. The switch fails closed: a value that
@@ -46,6 +49,20 @@ SENDING_TOOLS = frozenset(
         "nc_share_create",
         "nc_share_create_public_link",
         "nc_share_update",
+        "talk_send_message",
+        "talk_create_conversation",
+        "talk_add_participant",
+        "talk_react",
+        "nc_cookbook_import_recipe",
+    }
+)
+
+# Allowed, but not with attendees: Nextcloud sends each one an iMIP invitation.
+ATTENDEE_TOOLS = frozenset(
+    {
+        "nc_calendar_create_event",
+        "nc_calendar_update_event",
+        "nc_calendar_create_meeting",
     }
 )
 
@@ -82,8 +99,8 @@ def check_destructive_switch() -> None:
         )
     if _read_switch():
         logger.info(
-            "%s is on: permanent deletes, forced overwrites, sending mail and "
-            "creating or changing shares are refused",
+            "%s is on: permanent deletes, forced overwrites, sending, sharing, "
+            "invitations and recipe imports from a URL are refused",
             _KEY,
         )
 
@@ -101,8 +118,8 @@ def destructive_tools_disabled() -> bool:
 def _log_unrecognised(value: str) -> None:
     """Log once per value: the switch is read on every request."""
     logger.error(
-        "Unrecognised %s=%s; treating it as on (deletes, forced overwrites, sending and sharing "
-        "are refused). Set it to true or false.",
+        "Unrecognised %s=%s; treating it as on (deletes, forced overwrites, "
+        "sending, sharing and invitations are refused). Set it to true or false.",
         _KEY,
         value,
     )
@@ -165,8 +182,21 @@ def _overwrite_requested(value: Any) -> bool:
     return True
 
 
-def forced_overwrite_reason(name: str, arguments: dict[str, Any]) -> str | None:
-    """Why this call would overwrite without checking the version, or None."""
+def _names_attendees(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return value.strip(" ,\t\r\n") != ""
+    return bool(value)
+
+
+def blocked_call_reason(name: str, arguments: dict[str, Any]) -> str | None:
+    """Why this call is refused while the switch is on, or None."""
+    if name in ATTENDEE_TOOLS and _names_attendees(arguments.get("attendees")):
+        return (
+            "attendees would each get an invitation mail from Nextcloud. "
+            "Create the event without attendees, and let the user invite them."
+        )
     if name == "nc_webdav_write_file" and _is_wildcard_etag(arguments.get("if_match")):
         return (
             'if_match="*" overwrites the file whatever version it is. Read it '
@@ -184,11 +214,11 @@ def forced_overwrite_reason(name: str, arguments: dict[str, Any]) -> str | None:
     return None
 
 
-def refuse_forced_overwrite(name: str, arguments: dict[str, Any]) -> None:
-    """Refuse an unchecked overwrite when the switch is on."""
+def refuse_blocked_call(name: str, arguments: dict[str, Any]) -> None:
+    """Refuse an unchecked overwrite or an invitation when the switch is on."""
     if not destructive_tools_disabled():
         return
-    reason = forced_overwrite_reason(name, arguments)
+    reason = blocked_call_reason(name, arguments)
     if reason is not None:
         raise ToolError(
             f"{name}: refused on this server because {_KEY} is set. {reason}"
