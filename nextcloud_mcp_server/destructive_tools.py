@@ -192,6 +192,23 @@ def _names_attendees(value: Any) -> bool:
 
 def blocked_call_reason(name: str, arguments: dict[str, Any]) -> str | None:
     """Why this call is refused while the switch is on, or None."""
+    # Multi-action tools whose delete branch carries no destructive_hint. Only
+    # the known safe actions pass, so an unexpected spelling is refused too.
+    if name == "nc_calendar_bulk_operations" and arguments.get("operation") != "update":
+        return (
+            "only operation='update' is allowed: 'delete' removes events for good "
+            "and 'move' deletes and re-creates them. Ask the user to do it in "
+            "Nextcloud."
+        )
+    if name == "nc_calendar_manage_calendar" and arguments.get("action") not in (
+        "list",
+        "create",
+        "update",
+    ):
+        return (
+            "only the actions 'list', 'create' and 'update' are allowed: 'delete' "
+            "removes a whole calendar. Ask the user to do it in Nextcloud."
+        )
     if name in ATTENDEE_TOOLS and _names_attendees(arguments.get("attendees")):
         return (
             "attendees would each get an invitation mail from Nextcloud. "
