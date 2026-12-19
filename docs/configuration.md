@@ -1959,7 +1959,8 @@ remove them (see "Disabling Individual Tools").
 
 The switch fails closed. A value that is neither a recognised true spelling
 (`true`, `1`, `yes`, `on`) nor a recognised false spelling (`false`, `0`, `no`,
-`off`, empty) stops the server at start-up with an error. A value that changes
+`off`) stops the server at start-up with an error. An empty value counts as
+unrecognised here, unlike other flags. A value that changes
 to an unrecognised one later counts as on.
 
 ## Writing Collectives Pages That Are Open in the Editor (Optional)

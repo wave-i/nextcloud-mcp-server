@@ -226,7 +226,7 @@ async def test_off_leaves_forced_overwrites_alone(name, arguments):
     assert not result.is_error
 
 
-@pytest.mark.parametrize("value", ["ture", "enabled", "2", "true!"])
+@pytest.mark.parametrize("value", ["ture", "enabled", "2", "true!", ""])
 async def test_unrecognised_value_fails_closed(set_flag, value):
     set_flag(value)
 
@@ -327,7 +327,7 @@ async def test_on_still_runs_share_list(set_flag):
     assert not result.is_error
 
 
-@pytest.mark.parametrize("value", ["ture", "enabled", "2", "true!"])
+@pytest.mark.parametrize("value", ["ture", "enabled", "2", "true!", "", "  "])
 def test_unknown_value_stops_start_up(set_flag, value):
     from nextcloud_mcp_server.destructive_tools import check_destructive_switch
 

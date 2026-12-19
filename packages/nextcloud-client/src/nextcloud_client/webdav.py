@@ -351,7 +351,14 @@ def _destination_precondition_header(
       percent-encoded absolute DAV path used in ``Destination``, including
       the ``base_url`` subpath (see ``BaseNextcloudClient._dav_header_uri``).
     """
-    return {"If": f'<{destination_webdav_path}> (["{if_destination_match}"])'}
+    etag = normalize_etag(if_destination_match)
+    return {"If": f'<{destination_webdav_path}> (["{etag}"])'}
+
+
+#: What an etag may contain once normalised, before it goes into an ``If:``
+#: header. Nextcloud's are hexadecimal; anything with ``] ) ( < > "`` or
+#: whitespace could close the tagged list and add a condition of its own.
+_PLAIN_ETAG = re.compile(r"[A-Za-z0-9._:+=-]{1,256}")
 
 
 def _validate_destination_precondition(
@@ -370,6 +377,12 @@ def _validate_destination_precondition(
             "If: grammar has no wildcard, and 'the destination must exist' cannot "
             "be asserted this way — an If: condition naming a missing URI returns "
             "404, not 412. Use overwrite=True without a destination etag."
+        )
+    if not _PLAIN_ETAG.fullmatch(normalize_etag(if_destination_match) or ""):
+        raise ValueError(
+            "if_destination_match must be an etag as returned by a read: letters, "
+            "digits and . _ : + = - only. It goes into the WebDAV If: header, where "
+            "brackets, parentheses or quotes could change the condition."
         )
     if not overwrite:
         raise ValueError(

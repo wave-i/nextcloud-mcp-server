@@ -1990,3 +1990,55 @@ def test_range_total_never_raises_on_any_content_range(header):
 )
 def test_range_total_reads_only_an_ascii_total(header, total):
     assert _range_total(Mock(headers={"content-range": header})) == total
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("verb", ["move", "copy"])
+@pytest.mark.parametrize(
+    "crafted",
+    [
+        'x"]) (Not ["x',
+        "abc]) (Not [x",
+        "abc) (<x>",
+        "a b",
+        "abc\r\nX-Injected: 1",
+        "",
+        '""',
+    ],
+)
+async def test_destination_etag_must_be_plain(mocker, verb, crafted):
+    """A value with brackets, parentheses, quotes or whitespace inside could
+    close the tagged list and add an always-true condition of its own."""
+    client, http = _move_client(mocker)
+
+    with pytest.raises(ValueError, match="if_destination_match"):
+        await getattr(client, f"{verb}_resource")(
+            "a/old.txt", "b/new.txt", overwrite=True, if_destination_match=crafted
+        )
+
+    http.request.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("verb", ["move", "copy"])
+@pytest.mark.parametrize(
+    ("given", "sent"),
+    [
+        ("abc123", "abc123"),
+        ('"abc123"', "abc123"),
+        ('W/"abc123"', "abc123"),
+        ("abc123-gzip", "abc123"),
+    ],
+)
+async def test_destination_etag_is_normalised_before_the_header(
+    mocker, verb, given, sent
+):
+    """The etag a read hands out may carry quotes or a proxy suffix."""
+    client, http = _move_client(mocker)
+
+    await getattr(client, f"{verb}_resource")(
+        "a/old.txt", "b/new.txt", overwrite=True, if_destination_match=given
+    )
+
+    header = http.request.call_args.kwargs["headers"]["If"]
+    assert header == f'</remote.php/dav/files/testuser/b/new.txt> (["{sent}"])'
