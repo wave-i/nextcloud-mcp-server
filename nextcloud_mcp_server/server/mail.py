@@ -22,6 +22,7 @@ from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.destructive_tools import refuse_mail_move
 from nextcloud_mcp_server.models.mail import (
     GetAttachmentResponse,
     GetMessageResponse,
@@ -1033,6 +1034,10 @@ async def nc_mail_move_message(
 ) -> MailActionResponse:
     """Move a message to another mailbox (requires mail.write scope).
 
+    With ``MCP_DISABLE_DESTRUCTIVE_TOOLS`` set, a move into the trash or the
+    junk mailbox (or a subfolder of either) is refused: the trash can be
+    emptied automatically and junk purged, so that is a delete by another name.
+
     Args:
         message_id: Numeric message id
         destination_mailbox_id: Target mailbox id (``database_id`` from
@@ -1046,6 +1051,7 @@ async def nc_mail_move_message(
         id, which fails rather than repeating the move.
     """
     client = await get_client(ctx)
+    await refuse_mail_move(client.mail, destination_mailbox_id)
     with _mail_errors(f"moving message {message_id}"):
         await client.mail.move_message(message_id, destination_mailbox_id)
     return MailActionResponse(

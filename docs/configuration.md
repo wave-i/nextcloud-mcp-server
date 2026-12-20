@@ -1973,6 +1973,15 @@ With the switch on, `nc_calendar_bulk_operations` runs only
 them), and `nc_calendar_manage_calendar` runs only `list`, `create` and
 `update` (`delete` removes a whole calendar).
 
+Mail: `nc_mail_move_message` stays available for sorting, but a move into the
+trash or the junk mailbox, or a subfolder of either, is refused. The Mail app
+can empty the trash on its own after a retention period, and providers purge
+junk, so such a move is a delete with a delay. The trash and junk mailboxes are
+found by their special-use role and by the account's `trashMailboxId` and
+`junkMailboxId`; a destination that cannot be looked up is refused as well.
+`nc_mail_set_flags` with `junk=true` is refused for the same reason, because the
+Mail app may move the message to the junk mailbox.
+
 Deliberately not covered, because they reach no one outside the account or no
 arbitrary address:
 
