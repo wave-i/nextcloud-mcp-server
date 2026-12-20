@@ -1976,8 +1976,12 @@ Mail: `nc_mail_move_message` stays available for sorting, but a move into the
 trash or the junk mailbox, or a subfolder of either, is refused. The Mail app
 can empty the trash on its own after a retention period, and providers purge
 junk, so such a move is a delete with a delay. The trash and junk mailboxes are
-found by their special-use role and by the account's `trashMailboxId` and
-`junkMailboxId`; a destination that cannot be looked up is refused as well.
+found by their special-use role, by the account's `trashMailboxId` and
+`junkMailboxId`, and, for servers that flag neither, by a well-known name
+("Trash", "Deleted", "Deleted Items", "Deleted Messages", "Papierkorb",
+"Gelöschte Elemente", "Gelöschte Objekte", "Junk", "Junk E-mail", "Junk Email",
+"Spam", "Bulk Mail"; case-insensitive, on the last part of the folder name). A
+destination that cannot be looked up is refused as well.
 `nc_mail_set_flags` with `junk=true` is refused for the same reason, because the
 Mail app may move the message to the junk mailbox.
 

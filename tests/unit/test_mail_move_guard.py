@@ -251,3 +251,58 @@ async def test_off_allows_marking_junk():
     )
 
     assert not result.is_error
+
+
+# --- name fallback (no SPECIAL-USE, no role guessed) ------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Trash",
+        "Deleted Items",
+        "Papierkorb",
+        "Gelöschte Elemente",
+        "JUNK",
+        "Spam",
+        "Junk E-mail",
+        "INBOX.Deleted Messages",
+        "Archive/Spam",
+    ],
+)
+async def test_refuses_a_bin_known_only_by_name(name):
+    mail = AsyncMock()
+    mail.list_accounts.return_value = [{"id": 1}]
+    mail.get_mailboxes.return_value = [_mailbox(1, "INBOX"), _mailbox(9, name)]
+
+    assert await mail_move_refusal(mail, 9) is not None
+
+
+async def test_refuses_a_bin_known_only_by_display_name():
+    mail = AsyncMock()
+    mail.list_accounts.return_value = [{"id": 1}]
+    mail.get_mailboxes.return_value = [
+        _mailbox(9, "Gel&APY-schte Elemente", displayName="Gelöschte Elemente")
+    ]
+
+    assert await mail_move_refusal(mail, 9) is not None
+
+
+async def test_refuses_a_subfolder_of_a_bin_known_only_by_name():
+    mail = AsyncMock()
+    mail.list_accounts.return_value = [{"id": 1}]
+    mail.get_mailboxes.return_value = [
+        _mailbox(8, "Papierkorb", delimiter="/"),
+        _mailbox(9, "Papierkorb/2026", delimiter="/"),
+    ]
+
+    assert await mail_move_refusal(mail, 9) is not None
+
+
+@pytest.mark.parametrize("name", ["Trash talk", "Spammers list", "Projects.Junkyard"])
+async def test_names_that_only_contain_a_bin_word_are_allowed(name):
+    mail = AsyncMock()
+    mail.list_accounts.return_value = [{"id": 1}]
+    mail.get_mailboxes.return_value = [_mailbox(9, name, delimiter=".")]
+
+    assert await mail_move_refusal(mail, 9) is None

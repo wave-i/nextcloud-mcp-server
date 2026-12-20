@@ -80,6 +80,24 @@ _LAX_FALSE = frozenset({"0", "off", "f", "false", "n", "no"})
 # retention period, and providers purge junk.
 _BIN_ROLES = ("trash", "junk")
 
+# Folder names that mean trash or junk, for a server without SPECIAL-USE where
+# the Mail app guessed no role either. Compared case-insensitively against the
+# last segment of the mailbox name and against its display name.
+_BIN_NAMES = {
+    "trash": frozenset(
+        {
+            "trash",
+            "deleted",
+            "deleted items",
+            "deleted messages",
+            "papierkorb",
+            "gelöschte elemente",
+            "gelöschte objekte",
+        }
+    ),
+    "junk": frozenset({"junk", "junk e-mail", "junk email", "spam", "bulk mail"}),
+}
+
 
 def _read_switch() -> bool | None:
     """True or False for a recognised value, None for anything else."""
@@ -266,12 +284,34 @@ def _bin_role(mailbox: dict[str, Any], account: dict[str, Any]) -> str | None:
     if isinstance(special_role, str):
         roles.add(special_role.lower())
     mailbox_id = mailbox.get("databaseId")
+    names = _name_variants(mailbox)
     for role in _BIN_ROLES:
         if role in roles:
             return role
         if mailbox_id is not None and mailbox_id == account.get(f"{role}MailboxId"):
             return role
+        if names & _BIN_NAMES[role]:
+            return role
     return None
+
+
+def _name_variants(mailbox: dict[str, Any]) -> set[str]:
+    """The mailbox's last name segment and display name, case-folded."""
+    variants: set[str] = set()
+    name = mailbox.get("name")
+    if isinstance(name, str) and name:
+        delimiter = mailbox.get("delimiter")
+        delimiters = (
+            [delimiter] if isinstance(delimiter, str) and delimiter else [".", "/"]
+        )
+        last = name
+        for d in delimiters:
+            last = last.rsplit(d, 1)[-1]
+        variants.add(last.strip().casefold())
+    display_name = mailbox.get("displayName")
+    if isinstance(display_name, str) and display_name:
+        variants.add(display_name.strip().casefold())
+    return variants
 
 
 def _is_inside(child: dict[str, Any], parent: dict[str, Any]) -> bool:
@@ -291,8 +331,9 @@ async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | Non
     """Why moving mail into this mailbox is refused, or None.
 
     Refuses the trash and the junk mailbox and their subfolders, found by
-    special-use role or by the account's ``trashMailboxId`` /
-    ``junkMailboxId``. Fails closed: a destination that cannot be looked up,
+    special-use role, by the account's ``trashMailboxId`` / ``junkMailboxId``,
+    or, for servers that flag neither, by a well-known folder name such as
+    "Trash", "Deleted Items", "Papierkorb", "Junk" or "Spam". Fails closed: a destination that cannot be looked up,
     or that belongs to no account, is refused as well.
     """
     try:
