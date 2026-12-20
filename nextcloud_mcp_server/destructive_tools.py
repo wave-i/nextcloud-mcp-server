@@ -19,6 +19,12 @@ address it is given). They are not destructive, but they reach outside the
 user's own account. Calendar events stay available, but a call that names
 attendees is refused, because Nextcloud mails them an invitation.
 
+Moving mail into the trash or the junk mailbox is refused too
+(``mail_move_refusal``): the Mail app can empty the trash on its own after a
+retention period, and providers purge junk, so such a move is a delete with a
+delay. Marking a message as junk is refused for the same reason, since the Mail
+app may move it to the junk mailbox.
+
 Useful for deployments that hand an agent broad write access but want deletes
 to stay a human action. Off by default. The switch fails closed: a value that
 is neither a recognised true nor a recognised false spelling (empty counts as
@@ -66,9 +72,13 @@ ATTENDEE_TOOLS = frozenset(
     }
 )
 
-# Values pydantic's lax bool mode reads as False. Anything else passed as
-# ``overwrite`` may become True, so only these count as "no overwrite".
-_OVERWRITE_OFF = frozenset({"0", "off", "f", "false", "n", "no"})
+# Values pydantic's lax bool mode reads as False. Anything else passed as a
+# bool argument may become True, so only these count as "off".
+_LAX_FALSE = frozenset({"0", "off", "f", "false", "n", "no"})
+
+# Mailbox roles a move must not reach: the Mail app can empty the trash after a
+# retention period, and providers purge junk.
+_BIN_ROLES = ("trash", "junk")
 
 
 def _read_switch() -> bool | None:
@@ -172,13 +182,14 @@ def _is_wildcard_etag(value: Any) -> bool:
     return text.strip().strip('"').strip() == "*"
 
 
-def _overwrite_requested(value: Any) -> bool:
+def _lax_true(value: Any) -> bool:
+    """Whether pydantic's lax bool mode may read ``value`` as True."""
     if value is None or value is False:
         return False
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value != 0
     if isinstance(value, str):
-        return value.strip().lower() not in _OVERWRITE_OFF
+        return value.strip().lower() not in _LAX_FALSE
     return True
 
 
@@ -219,8 +230,14 @@ def blocked_call_reason(name: str, arguments: dict[str, Any]) -> str | None:
             'if_match="*" overwrites the file whatever version it is. Read it '
             "with nc_webdav_read_file and pass the etag it returned instead."
         )
+    if name == "nc_mail_set_flags" and _lax_true(arguments.get("junk")):
+        return (
+            "junk=True can make the Mail app move the message to the junk "
+            "mailbox, which the provider may purge. Ask the user to mark it "
+            "as junk in Nextcloud."
+        )
     if name in ("nc_webdav_move_resource", "nc_webdav_copy_resource"):
-        if _overwrite_requested(arguments.get("overwrite")) and arguments.get(
+        if _lax_true(arguments.get("overwrite")) and arguments.get(
             "if_destination_match"
         ) in (None, ""):
             return (
@@ -239,4 +256,89 @@ def refuse_blocked_call(name: str, arguments: dict[str, Any]) -> None:
     if reason is not None:
         raise ToolError(
             f"{name}: refused on this server because {_KEY} is set. {reason}"
+        )
+
+
+def _bin_role(mailbox: dict[str, Any], account: dict[str, Any]) -> str | None:
+    """``"trash"`` or ``"junk"`` if this mailbox is one, else None."""
+    roles = {str(r).lower() for r in mailbox.get("specialUse") or []}
+    special_role = mailbox.get("specialRole")
+    if isinstance(special_role, str):
+        roles.add(special_role.lower())
+    mailbox_id = mailbox.get("databaseId")
+    for role in _BIN_ROLES:
+        if role in roles:
+            return role
+        if mailbox_id is not None and mailbox_id == account.get(f"{role}MailboxId"):
+            return role
+    return None
+
+
+def _is_inside(child: dict[str, Any], parent: dict[str, Any]) -> bool:
+    """Whether ``child`` is ``parent`` or one of its subfolders."""
+    if child is parent:
+        return True
+    child_name = child.get("name")
+    parent_name = parent.get("name")
+    if not isinstance(child_name, str) or not isinstance(parent_name, str):
+        return False
+    delimiter = parent.get("delimiter")
+    delimiters = [delimiter] if isinstance(delimiter, str) and delimiter else [".", "/"]
+    return any(child_name.startswith(parent_name + d) for d in delimiters)
+
+
+async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | None:
+    """Why moving mail into this mailbox is refused, or None.
+
+    Refuses the trash and the junk mailbox and their subfolders, found by
+    special-use role or by the account's ``trashMailboxId`` /
+    ``junkMailboxId``. Fails closed: a destination that cannot be looked up,
+    or that belongs to no account, is refused as well.
+    """
+    try:
+        for account in await mail.list_accounts():
+            account_id = account.get("id", account.get("accountId"))
+            if account_id is None:
+                continue
+            mailboxes = await mail.get_mailboxes(account_id)
+            destination = next(
+                (m for m in mailboxes if m.get("databaseId") == destination_mailbox_id),
+                None,
+            )
+            if destination is None:
+                continue
+            for mailbox in mailboxes:
+                role = _bin_role(mailbox, account)
+                if role is not None and _is_inside(destination, mailbox):
+                    return (
+                        f"mailbox {destination_mailbox_id} is the {role} mailbox "
+                        "or inside it, and a move there is a delete with a "
+                        "delay. Ask the user to do it in Nextcloud."
+                    )
+            return None
+    except Exception:
+        logger.warning(
+            "Could not check mailbox %s before a move; refusing it",
+            destination_mailbox_id,
+            exc_info=True,
+        )
+        return (
+            f"mailbox {destination_mailbox_id} could not be checked, so the "
+            "move is refused. Try again, or ask the user to move it in Nextcloud."
+        )
+    return (
+        f"mailbox {destination_mailbox_id} was not found in any mail account, so "
+        "the move is refused. Use a databaseId from nc_mail_list_mailboxes."
+    )
+
+
+async def refuse_mail_move(mail: Any, destination_mailbox_id: int) -> None:
+    """Refuse a mail move into the trash or junk mailbox when the switch is on."""
+    if not destructive_tools_disabled():
+        return
+    reason = await mail_move_refusal(mail, destination_mailbox_id)
+    if reason is not None:
+        raise ToolError(
+            f"nc_mail_move_message: refused on this server because {_KEY} is "
+            f"set. {reason}"
         )
