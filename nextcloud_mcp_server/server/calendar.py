@@ -6,11 +6,15 @@ import httpx2
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from nextcloud_client.calendar import BULK_EVENT_LIMIT
+from nextcloud_client.calendar import BULK_EVENT_LIMIT, EventHasAttendeesError
 from nextcloud_client.dav_errors import DavPreconditionFailed
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.destructive_tools import (
+    attendee_update_refusal,
+    destructive_tools_disabled,
+)
 from nextcloud_mcp_server.models.calendar import (
     AvailabilitySlot,
     Calendar,
@@ -515,16 +519,33 @@ def configure_calendar_tools(mcp: MCPServer):
         if reminders is not None:
             event_data["reminders"] = _reminders_to_dicts(reminders)
 
-        if recurrence_id:
-            try:
-                return await client.calendar.update_event_occurrence(
-                    calendar_name, event_uid, recurrence_id, event_data, etag
-                )
-            except ValueError as e:
-                raise ToolError(str(e)) from e
-        return await client.calendar.update_event(
-            calendar_name, event_uid, event_data, etag
-        )
+        # With the switch on, an event that already has attendees is left alone:
+        # Nextcloud mails them on any change, not only when one is added.
+        refuse_attendees = destructive_tools_disabled()
+        try:
+            if recurrence_id:
+                try:
+                    return await client.calendar.update_event_occurrence(
+                        calendar_name,
+                        event_uid,
+                        recurrence_id,
+                        event_data,
+                        etag,
+                        refuse_attendees=refuse_attendees,
+                    )
+                except EventHasAttendeesError:
+                    raise
+                except ValueError as e:
+                    raise ToolError(str(e)) from e
+            return await client.calendar.update_event(
+                calendar_name,
+                event_uid,
+                event_data,
+                etag,
+                refuse_attendees=refuse_attendees,
+            )
+        except EventHasAttendeesError as e:
+            raise attendee_update_refusal(str(e)) from e
 
     @mcp.tool(
         title="Delete Calendar Event",
@@ -1026,7 +1047,10 @@ def configure_calendar_tools(mcp: MCPServer):
                 raise ToolError("No update data provided for update operation")
 
             return await client.calendar.bulk_update_events(
-                filter_criteria, update_data, apply_to_series=apply_to_series
+                filter_criteria,
+                update_data,
+                apply_to_series=apply_to_series,
+                refuse_attendees=destructive_tools_disabled(),
             )
 
         elif operation == "move":

@@ -17,7 +17,9 @@ user's name (``SENDING_TOOLS``): sending mail, creating or widening shares,
 sending in Talk, and importing a recipe from a URL (Nextcloud fetches any
 address it is given). They are not destructive, but they reach outside the
 user's own account. Calendar events stay available, but a call that names
-attendees is refused, because Nextcloud mails them an invitation.
+attendees is refused, because Nextcloud mails them an invitation. Updating an
+event that already has attendees is refused for the same reason
+(``attendee_update_refusal``).
 
 Moving mail into the trash or the junk mailbox is refused too
 (``mail_move_refusal``): the Mail app can empty the trash on its own after a
@@ -370,6 +372,14 @@ async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | Non
     return (
         f"mailbox {destination_mailbox_id} was not found in any mail account, so "
         "the move is refused. Use a databaseId from nc_mail_list_mailboxes."
+    )
+
+
+def attendee_update_refusal(reason: str) -> ToolError:
+    """The error for updating an event whose attendees Nextcloud would mail."""
+    return ToolError(
+        f"nc_calendar_update_event: refused on this server because {_KEY} is "
+        f"set: {reason}"
     )
 
 

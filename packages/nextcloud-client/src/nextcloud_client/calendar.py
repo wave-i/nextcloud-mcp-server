@@ -60,6 +60,29 @@ BULK_EVENT_LIMIT = 1000
 _MAILTO = "mailto:"
 
 
+class EventHasAttendeesError(ValueError):
+    """An update was refused because the stored event has attendees.
+
+    Nextcloud mails every attendee when such an event changes, whichever field
+    changed. Raised only for callers that ask for it with ``refuse_attendees``.
+    """
+
+
+# An ATTENDEE property at the start of an unfolded content line, optionally with
+# a group prefix. Also matches one inside an override or an EMAIL alarm.
+_ATTENDEE_LINE = re.compile(r"^(?:[\w-]+\.)?ATTENDEE[;:]", re.IGNORECASE | re.MULTILINE)
+
+
+def _refuse_if_attendees(raw_ical: str) -> None:
+    """Raise :class:`EventHasAttendeesError` if any component has an attendee."""
+    unfolded = re.sub(r"\r?\n[ \t]", "", raw_ical)
+    if _ATTENDEE_LINE.search(unfolded):
+        raise EventHasAttendeesError(
+            "this event has attendees, and Nextcloud mails each of them when it "
+            "changes. Ask the user to change it in Nextcloud."
+        )
+
+
 class CalendarNotFoundError(LookupError):
     """A ``calendar_name`` that addresses no existing calendar collection.
 
@@ -1366,6 +1389,8 @@ class CalendarClient:
         event_uid: str,
         event_data: dict[str, Any],
         etag: str = "",
+        *,
+        refuse_attendees: bool = False,
     ) -> dict[str, Any]:
         """Update an existing calendar event.
 
@@ -1374,8 +1399,11 @@ class CalendarClient:
                 :class:`DavPreconditionFailed` if the event changed since. When
                 omitted, the ETag observed during this call's own read is used,
                 which still closes the read-modify-write window opened here.
+            refuse_attendees: Refuse the update if the stored event has
+                attendees. Checked on the same read the write is guarded by.
 
         Raises:
+            EventHasAttendeesError: If ``refuse_attendees`` is set and it has any.
             DavPreconditionFailed: If the event changed since ``etag`` was read.
         """
         await self._ensure_calendar_home()
@@ -1397,6 +1425,8 @@ class CalendarClient:
         # but no ORGANIZER (written before #1497) gets one on any update, so a
         # later delete still sends attendees a CANCEL.
         stored = str(event.data or "")
+        if refuse_attendees:
+            _refuse_if_attendees(stored)
         needs_organizer = bool(event_data.get("attendees")) or (
             "ATTENDEE" in stored and "ORGANIZER" not in stored
         )
@@ -1637,6 +1667,8 @@ class CalendarClient:
         recurrence_id: str,
         event_data: dict[str, Any],
         etag: str = "",
+        *,
+        refuse_attendees: bool = False,
     ) -> dict[str, Any]:
         """Change one occurrence of a recurring event, leaving the series as is.
 
@@ -1645,12 +1677,16 @@ class CalendarClient:
         the same occurrence again edits that override.
 
         Raises:
+            EventHasAttendeesError: If ``refuse_attendees`` is set and any part
+                of the series has attendees.
             ValueError: If the event does not repeat, ``recurrence_id`` names no
                 occurrence, or ``event_data`` carries series-only fields.
             DavPreconditionFailed: If the event changed since ``etag`` was read.
         """
 
         async def rewrite(raw: str) -> str:
+            if refuse_attendees:
+                _refuse_if_attendees(raw)
             needs_organizer = bool(event_data.get("attendees")) or (
                 "ATTENDEE" in raw and "ORGANIZER" not in raw
             )
@@ -3788,8 +3824,14 @@ class CalendarClient:
         filter_criteria: dict[str, Any],
         update_data: dict[str, Any],
         apply_to_series: bool = False,
+        *,
+        refuse_attendees: bool = False,
     ) -> dict[str, Any]:
-        """Bulk update events matching filter criteria."""
+        """Bulk update events matching filter criteria.
+
+        With ``refuse_attendees``, events that have attendees are left alone and
+        reported as failed.
+        """
         await self._ensure_calendar_home()
         try:
             start_datetime = None
@@ -3816,7 +3858,10 @@ class CalendarClient:
             for event in targets:
                 try:
                     await self.update_event(
-                        event["calendar_name"], event["uid"], update_data
+                        event["calendar_name"],
+                        event["uid"],
+                        update_data,
+                        refuse_attendees=refuse_attendees,
                     )
                     updated_count += 1
                     results.append(

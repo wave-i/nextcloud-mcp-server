@@ -1960,9 +1960,11 @@ user's name, or make Nextcloud fetch an address the agent chooses:
 
 `nc_calendar_create_event`, `nc_calendar_update_event` and
 `nc_calendar_create_meeting` stay available, but a call that names attendees is
-refused, because Nextcloud mails each attendee an invitation. Changing or
-deleting an event that already has attendees can still send them an update or
-a cancellation; that is Nextcloud's scheduling, not a tool argument. To remove
+refused, because Nextcloud mails each attendee an invitation. Updating an event
+that already has attendees is refused too: Nextcloud mails them on any change,
+even to the description. A bulk update leaves such events alone and reports them
+as failed. An email reminder on an event without attendees is still possible; it
+mails the calendar's owner. To remove
 further tools, name them in `MCP_DISABLED_TOOLS` (see "Disabling Individual
 Tools").
 
