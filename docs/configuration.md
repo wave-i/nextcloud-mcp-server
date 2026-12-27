@@ -258,6 +258,7 @@ NEXTCLOUD_VERIFY_SSL=false
 | `NEXTCLOUD_VERIFY_SSL` | ⚠️ Optional | `true` | Set to `false` to disable TLS certificate verification |
 | `NEXTCLOUD_CA_BUNDLE` | ⚠️ Optional | - | Path to a PEM CA bundle file for custom certificate authorities |
 | `NEXTCLOUD_HTTP_KEEPALIVE` | ⚠️ Optional | `true` | Reuse pooled keep-alive connections for the Nextcloud httpx client. Set to `false` to open a fresh connection per request. See the note below. |
+| `MCP_HTTP_KEEP_ALIVE_TIMEOUT` | ⚠️ Optional | `5` | Seconds the MCP server keeps an idle client connection open (uvicorn's `timeout_keep_alive`). If MCP clients report `ECONNRESET` on a call that follows a pause of about 5 seconds, raise it above the client's own idle timeout, e.g. `75`. |
 
 > **`NEXTCLOUD_HTTP_KEEPALIVE`** — With the default (`true`) the httpx client pools
 > and reuses connections. Setting it to `false` builds the transport with

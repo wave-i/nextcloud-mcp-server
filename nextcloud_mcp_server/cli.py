@@ -329,7 +329,30 @@ def run(
         # else 127.0.0.1), so passing it unconditionally only ever adds the
         # settings.toml source on top. See GH #1284.
         forwarded_allow_ips=settings.forwarded_allow_ips,
+        timeout_keep_alive=keep_alive_timeout(),
     )
+
+
+def keep_alive_timeout() -> int:
+    """Seconds an idle client connection stays open (``MCP_HTTP_KEEP_ALIVE_TIMEOUT``).
+
+    uvicorn closes an idle keep-alive connection after 5 s. A client whose pool
+    keeps connections longer and sends its next request just as the server
+    closes one gets a reset (ECONNRESET), and a ``tools/call`` is not retried
+    because it may not be idempotent. Raising this above the client's own idle
+    timeout lets the client close first.
+    """
+    raw = cfg("MCP_HTTP_KEEP_ALIVE_TIMEOUT", 5)
+    try:
+        seconds = int(str(raw).strip())
+    except ValueError:
+        seconds = 0
+    if seconds < 1:
+        raise click.ClickException(
+            f"MCP_HTTP_KEEP_ALIVE_TIMEOUT must be a whole number of seconds, "
+            f"1 or more; got {raw!r}"
+        )
+    return seconds
 
 
 def _is_ip_or_network(token: str) -> bool:

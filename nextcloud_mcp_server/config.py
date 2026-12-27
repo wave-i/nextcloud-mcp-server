@@ -538,6 +538,9 @@ _DEFAULTS: dict[str, Any] = {
     # 127.0.0.1). Declared here so the key is settable from settings.toml, not
     # only as the env var uvicorn already reads on its own.
     "forwarded_allow_ips": None,
+    # Seconds uvicorn keeps an idle HTTP/1.1 connection open for reuse. Read via
+    # cfg() in cli.py; 5 is uvicorn's own default.
+    "mcp_http_keep_alive_timeout": 5,
     # Document processing (no master switch: each optional processor has its own
     # ENABLE_* flag, and parsing on read is the caller's per-call decision)
     "document_processor": "unstructured",
