@@ -27,6 +27,15 @@ retention period, and providers purge junk, so such a move is a delete with a
 delay. Marking a message as junk is refused for the same reason, since the Mail
 app may move it to the junk mailbox.
 
+With ``MCP_ALLOW_CALENDAR_EVENT_DELETE=true`` as well, one delete stays
+available: ``nc_calendar_delete_event`` for a whole event, which Nextcloud moves
+into the calendar trash bin (the owner's, for a shared calendar). Only then, and
+only for an event without attendees, on a server whose trash bin keeps it for a
+day or more; deleting one date of a series is still refused, because that
+rewrites the series and leaves nothing in the trash bin. The variable does
+nothing while the switch is off, and like the switch it stops start-up on a
+value that is neither true nor false.
+
 Useful for deployments that hand an agent broad write access but want deletes
 to stay a human action. Off by default. The switch fails closed: a value that
 is neither a recognised true nor a recognised false spelling (empty counts as
@@ -49,6 +58,11 @@ from nextcloud_mcp_server.utils.parsing import _FALSE, _TRUE
 logger = logging.getLogger(__name__)
 
 _KEY = "MCP_DISABLE_DESTRUCTIVE_TOOLS"
+_ALLOW_EVENT_DELETE_KEY = "MCP_ALLOW_CALENDAR_EVENT_DELETE"
+
+# Destructive by annotation, but with the opt-in above they only ever move a
+# whole event into the calendar trash bin (see ``calendar_event_delete_allowed``).
+TRASH_DELETE_TOOLS = frozenset({"nc_calendar_delete_event"})
 
 # Not destructive, but they act towards other people in the user's name.
 SENDING_TOOLS = frozenset(
@@ -120,6 +134,32 @@ def _read_switch() -> bool | None:
     return None
 
 
+def _read_allow_event_delete() -> bool | None:
+    """True or False for a recognised value, None for anything else."""
+    value = cfg(_ALLOW_EVENT_DELETE_KEY, False)
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    word = str(value).strip().lower()
+    if word == "":
+        return None
+    if word in _TRUE:
+        return True
+    if word in _FALSE:
+        return False
+    return None
+
+
+def calendar_event_delete_allowed() -> bool:
+    """Whether whole events may be deleted into the trash bin under the switch.
+
+    An unrecognised value counts as no: unlike the switch itself, the safe
+    reading of a typo here is the narrower one.
+    """
+    return _read_allow_event_delete() is True
+
+
 def check_destructive_switch() -> None:
     """Stop start-up on a value that is neither true nor false."""
     if _read_switch() is None:
@@ -127,12 +167,23 @@ def check_destructive_switch() -> None:
             f"{_KEY} has an unrecognised value; set it to true or false. "
             "The server does not start, so a typo cannot re-enable deletes."
         )
+    if _read_allow_event_delete() is None:
+        raise RuntimeError(
+            f"{_ALLOW_EVENT_DELETE_KEY} has an unrecognised value; set it to true "
+            "or false."
+        )
     if _read_switch():
         logger.info(
             "%s is on: permanent deletes, forced overwrites, sending, sharing, "
             "invitations and recipe imports from a URL are refused",
             _KEY,
         )
+        if calendar_event_delete_allowed():
+            logger.info(
+                "%s is on: whole calendar events without attendees may be "
+                "deleted into the calendar trash bin",
+                _ALLOW_EVENT_DELETE_KEY,
+            )
 
 
 def destructive_tools_disabled() -> bool:
@@ -160,8 +211,15 @@ def _is_destructive(tool: Any) -> bool:
     return bool(annotations is not None and annotations.destructive_hint)
 
 
+def _trash_delete_exempt(name: str | None) -> bool:
+    return name in TRASH_DELETE_TOOLS and calendar_event_delete_allowed()
+
+
 def _is_blocked(tool: Any) -> bool:
-    return _is_destructive(tool) or getattr(tool, "name", None) in SENDING_TOOLS
+    name = getattr(tool, "name", None)
+    if _trash_delete_exempt(name):
+        return False
+    return _is_destructive(tool) or name in SENDING_TOOLS
 
 
 def hide_destructive_tools(tools: list) -> list:
@@ -184,6 +242,8 @@ def refuse_destructive_tool(mcp: Any, name: str) -> None:
             f"Tool {name} is disabled on this server: it sends or shares in the "
             f"user's name, and {_KEY} is set. Ask the user to do it in Nextcloud."
         )
+    if _trash_delete_exempt(name):
+        return
     tool = mcp._tool_manager.get_tool(name)
     if tool is not None and _is_destructive(tool):
         raise ToolError(
@@ -239,6 +299,14 @@ def blocked_call_reason(name: str, arguments: dict[str, Any]) -> str | None:
         return (
             "only the actions 'list', 'create' and 'update' are allowed: 'delete' "
             "removes a whole calendar. Ask the user to do it in Nextcloud."
+        )
+    if name in TRASH_DELETE_TOOLS and arguments.get("recurrence_id") not in (
+        None,
+        "",
+    ):
+        return (
+            "deleting one date rewrites the series and leaves nothing in the "
+            "trash bin to restore. Ask the user to remove that date in Nextcloud."
         )
     if name in ATTENDEE_TOOLS and _names_attendees(arguments.get("attendees")):
         return (
@@ -372,6 +440,14 @@ async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | Non
     return (
         f"mailbox {destination_mailbox_id} was not found in any mail account, so "
         "the move is refused. Use a databaseId from nc_mail_list_mailboxes."
+    )
+
+
+def calendar_delete_refusal(reason: str) -> ToolError:
+    """The error for a trash-bin delete that would not be safe."""
+    return ToolError(
+        f"nc_calendar_delete_event: refused on this server because {_KEY} is "
+        f"set: {reason}"
     )
 
 

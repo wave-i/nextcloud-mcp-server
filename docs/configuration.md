@@ -1964,9 +1964,35 @@ refused, because Nextcloud mails each attendee an invitation. Updating an event
 that already has attendees is refused too: Nextcloud mails them on any change,
 even to the description. A bulk update leaves such events alone and reports them
 as failed. An email reminder on an event without attendees is still possible; it
-mails the calendar's owner. To remove
+mails the calendar's owner (on Nextcloud 34, checked with a calendar shared for
+editing: also everyone it is shared with for editing, if the instance sets
+`occ config:app:set dav sendEventRemindersToSharedUsers --value=no`). To remove
 further tools, name them in `MCP_DISABLED_TOOLS` (see "Disabling Individual
 Tools").
+
+### Deleting calendar events into the trash bin
+
+```bash
+MCP_DISABLE_DESTRUCTIVE_TOOLS=true
+MCP_ALLOW_CALENDAR_EVENT_DELETE=true  # keep nc_calendar_delete_event, trash bin only
+```
+
+With both set, `nc_calendar_delete_event` stays listed and deletes a whole event
+into the calendar trash bin, where the user can restore it (Calendar → Trash
+bin). In a calendar someone shared, it lands in the owner's trash bin. Each call
+is refused, before anything is deleted, when:
+
+- the event has attendees: Nextcloud would mail each a cancellation;
+- the trash bin would not keep it for a day or more (`calendarRetentionObligation`
+  below 86400 seconds, or a server without a calendar trash bin);
+- `recurrence_id` is given: deleting one date rewrites the series and leaves
+  nothing in the trash bin.
+
+The delete carries the ETag of the version it checked, so an attendee added
+in between makes it fail rather than mail them. Deleting tasks, calendars and
+everything else stays refused. The variable has no effect while
+`MCP_DISABLE_DESTRUCTIVE_TOOLS` is off, and a value that is neither true nor
+false stops start-up.
 
 Two calendar tools combine several actions and carry no `destructive_hint`.
 With the switch on, `nc_calendar_bulk_operations` runs only

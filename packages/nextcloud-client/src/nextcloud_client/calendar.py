@@ -73,14 +73,40 @@ class EventHasAttendeesError(ValueError):
 _ATTENDEE_LINE = re.compile(r"^(?:[\w-]+\.)?ATTENDEE[;:]", re.IGNORECASE | re.MULTILINE)
 
 
-def _refuse_if_attendees(raw_ical: str) -> None:
+def _refuse_if_attendees(raw_ical: str, *, deleting: bool = False) -> None:
     """Raise :class:`EventHasAttendeesError` if any component has an attendee."""
     unfolded = re.sub(r"\r?\n[ \t]", "", raw_ical)
     if _ATTENDEE_LINE.search(unfolded):
+        what = "it is deleted" if deleting else "it changes"
+        verb = "delete" if deleting else "change"
         raise EventHasAttendeesError(
-            "this event has attendees, and Nextcloud mails each of them when it "
-            "changes. Ask the user to change it in Nextcloud."
+            f"this event has attendees, and Nextcloud mails each of them when "
+            f"{what}. Ask the user to {verb} it in Nextcloud."
         )
+
+
+class CalendarTrashbinUnavailableError(ValueError):
+    """A delete was refused because the calendar trash bin would not keep it.
+
+    Raised by :meth:`CalendarClient.delete_event_to_trash` when the server does
+    not report a trash bin retention of at least
+    :data:`MIN_TRASHBIN_RETENTION_SECONDS`.
+    """
+
+
+# A deleted event must stay restorable at least this long. Nextcloud keeps
+# calendar objects for ``calendarRetentionObligation`` seconds (30 days by
+# default); 0 makes the next background job purge them.
+MIN_TRASHBIN_RETENTION_SECONDS = 24 * 60 * 60
+
+_RETENTION_PROPFIND = (
+    '<?xml version="1.0" encoding="utf-8"?>'
+    '<d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.com/ns">'
+    "<d:prop><nc:trash-bin-retention-duration/></d:prop></d:propfind>"
+)
+_RETENTION_VALUE = re.compile(
+    r"<(?:[\w-]+:)?trash-bin-retention-duration[^>]*>\s*(\d+)\s*<", re.IGNORECASE
+)
 
 
 class CalendarNotFoundError(LookupError):
@@ -1637,6 +1663,103 @@ class CalendarClient:
         return await self._delete_dav_object(
             calendar_name, event_uid, cdav.CompFilter("VEVENT"), "event"
         )
+
+    async def trashbin_retention_seconds(self) -> int | None:
+        """How long the calendar trash bin keeps deleted objects, or None.
+
+        None means the server did not say: no trash bin (Nextcloud before 22),
+        or a response this parser does not recognise. Retention is set for the
+        whole instance, so the user's own trash bin answers for every calendar
+        they can write to, shared ones included.
+        """
+        await self._ensure_calendar_home()
+        url = f"{str(self._calendar_home_url).rstrip('/')}/trashbin/"
+        try:
+            response = await self._dav_client.request(
+                url,
+                "PROPFIND",
+                _RETENTION_PROPFIND,
+                {"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
+            )
+        except (caldav_error.DAVError, httpx2.HTTPError) as e:
+            logger.debug("Calendar trashbin PROPFIND failed: %s", e)
+            return None
+        if response.status >= 400:
+            return None
+        raw = getattr(response, "raw", b"") or b""
+        text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        match = _RETENTION_VALUE.search(text)
+        return int(match.group(1)) if match else None
+
+    async def delete_event_to_trash(
+        self, calendar_name: str, event_uid: str
+    ) -> dict[str, Any]:
+        """Delete a whole event so that it lands in the calendar trash bin.
+
+        For servers that keep permanent deletes a human action. Refuses, before
+        anything is deleted, when:
+
+        * the event has attendees anywhere (series, override or alarm):
+          Nextcloud mails each of them a cancellation;
+        * the trash bin would not keep it for at least a day
+          (:data:`MIN_TRASHBIN_RETENTION_SECONDS`).
+
+        The DELETE carries the ETag of the version that was checked, so an
+        attendee added in between makes it fail with
+        :class:`DavPreconditionFailed` instead of mailing them. In a calendar
+        someone shared, the event lands in the owner's trash bin.
+
+        Raises:
+            EventHasAttendeesError: The event has attendees.
+            CalendarTrashbinUnavailableError: The trash bin would not keep it.
+            DavPreconditionFailed: The event changed since it was checked.
+            ValueError: The server returned no ETag to guard the delete with.
+        """
+        await self._ensure_calendar_home()
+        calendar = await self._get_calendar(calendar_name)
+        try:
+            event = await self._async_object_by_uid(
+                calendar, event_uid, cdav.CompFilter("VEVENT")
+            )
+        except caldav_error.NotFoundError:
+            return {"success": True, "status_code": 404}
+        await _maybe_await(event.load(only_if_unloaded=True))
+        _refuse_if_attendees(str(event.data or ""), deleting=True)
+
+        retention = await self.trashbin_retention_seconds()
+        if retention is None or retention < MIN_TRASHBIN_RETENTION_SECONDS:
+            raise CalendarTrashbinUnavailableError(
+                "the calendar trash bin on this server would not keep the event "
+                f"(retention: {'unknown' if retention is None else f'{retention} s'})"
+                ", so the delete could not be undone. Ask the user to delete it "
+                "in Nextcloud."
+            )
+
+        etag = await self._object_etag(event)
+        if not etag:
+            raise ValueError(
+                f"Cannot delete event {event_uid} safely: the server returned no ETag"
+            )
+        url = str(event.url)
+        response = await self._dav_client.request(url, "DELETE", "", {"If-Match": etag})
+        if response.status >= 400:
+            logger.warning(
+                "Delete of event %s to the trash bin refused with %s",
+                event_uid,
+                response.status,
+            )
+            raise dav_error_from_response(
+                response.status,
+                method="DELETE",
+                url=url,
+                body=getattr(response, "raw", b"") or b"",
+            )
+        logger.debug("Deleted event %s into the calendar trash bin", event_uid)
+        return {
+            "success": True,
+            "status_code": response.status,
+            "retention_seconds": retention,
+        }
 
     async def _rewrite_event(
         self,

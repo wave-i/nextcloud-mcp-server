@@ -169,6 +169,9 @@ _DEFAULTS: dict[str, Any] = {
     # Hide and refuse every tool annotated destructive_hint=True (permanent
     # deletes) -- see destructive_tools.py. Read via cfg(), like the gate above.
     "mcp_disable_destructive_tools": False,
+    # With the switch on, keep nc_calendar_delete_event for whole events
+    # without attendees, deleted into the calendar trash bin.
+    "mcp_allow_calendar_event_delete": False,
     "enable_semantic_search": False,
     "enable_background_operations": False,
     "vector_sync_enabled": False,

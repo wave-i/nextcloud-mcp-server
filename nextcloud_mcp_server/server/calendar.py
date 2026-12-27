@@ -6,13 +6,18 @@ import httpx2
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
-from nextcloud_client.calendar import BULK_EVENT_LIMIT, EventHasAttendeesError
+from nextcloud_client.calendar import (
+    BULK_EVENT_LIMIT,
+    CalendarTrashbinUnavailableError,
+    EventHasAttendeesError,
+)
 from nextcloud_client.dav_errors import DavPreconditionFailed
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.destructive_tools import (
     attendee_update_refusal,
+    calendar_delete_refusal,
     destructive_tools_disabled,
 )
 from nextcloud_mcp_server.models.calendar import (
@@ -577,8 +582,40 @@ def configure_calendar_tools(mcp: MCPServer):
         A server *refusal* — a scheduled/iMIP object, or a stale entry in the
         calendar trashbin holding the UID — comes back with ``success=False`` and
         a message explaining the likely cause, rather than raising.
+
+        On a server that keeps permanent deletes a human action, this tool may
+        still be offered for whole events only: the event goes into the calendar
+        trash bin, where the user can restore it. An event with attendees, or a
+        single date of a series, is refused there.
         """
         client = await get_client(ctx)
+        if destructive_tools_disabled():
+            # Only reachable with MCP_ALLOW_CALENDAR_EVENT_DELETE: everything
+            # else is refused before the call gets here.
+            if recurrence_id:
+                raise calendar_delete_refusal(
+                    "deleting one date rewrites the series and leaves nothing in "
+                    "the trash bin to restore."
+                )
+            try:
+                trashed = await client.calendar.delete_event_to_trash(
+                    calendar_name, event_uid
+                )
+            except (EventHasAttendeesError, CalendarTrashbinUnavailableError) as e:
+                raise calendar_delete_refusal(str(e)) from e
+            days = (trashed.get("retention_seconds") or 0) // 86400
+            return DeleteEventResponse(
+                success=True,
+                status_code=trashed.get("status_code"),
+                message=(
+                    "Moved to the calendar trash bin (the owner's, for a shared "
+                    f"calendar); it can be restored there for {days} days."
+                    if trashed.get("status_code") != 404
+                    else "No such event; nothing was deleted."
+                ),
+                deleted_uid=event_uid,
+                calendar_name=calendar_name,
+            )
         if recurrence_id:
             try:
                 occurrence = await client.calendar.delete_event_occurrence(
