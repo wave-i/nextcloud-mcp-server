@@ -1675,7 +1675,9 @@ def configure_webdav_tools(mcp: MCPServer):
             # switch hides it unless MCP_ALLOW_FILE_TRASH opts in; it only ever
             # deletes into a trash bin.
             destructive_hint=True,
-            idempotent_hint=True,  # A second call finds nothing (404)
+            # Not a safe repeat: a second call checks and deletes whatever is
+            # at the path by then, also a file that took the old one's place.
+            idempotent_hint=False,
             open_world_hint=True,
         ),
     )
@@ -1690,7 +1692,8 @@ def configure_webdav_tools(mcp: MCPServer):
         federated storage, group folders, no permission to delete, an
         unclear answer from the server about whose file it is, or a file that
         changed while it was being checked (a file is deleted only if it is
-        still the version that was looked at).
+        still the version that was looked at, a folder is refused if anything
+        inside it changed during the checks).
 
         Nextcloud can still delete for good in cases no client sees
         beforehand (a size limit on the trash bin, a failed database write, an
@@ -1698,8 +1701,14 @@ def configure_webdav_tools(mcp: MCPServer):
         is True only when exactly one new entry has this path as its original
         location, and entry_ids then holds that one entry. Otherwise (no such
         entry, several, the trash bin unreadable afterwards, an unclear answer
-        to the delete) success is False, entry_ids is empty, and the message
-        says to tell the user. The delete is sent once.
+        to the delete, also a 404 to the delete itself) success is False,
+        entry_ids is empty, and the message says to tell the user. The delete
+        is sent once. If nothing is at the path when it is looked at, no
+        delete is sent and recovery is absent.
+
+        Do not simply call it again after an unclear answer. Look at the path
+        and at the trash bin first: a second call checks and deletes whatever
+        is at that path by then.
 
         Where it should land:
         * your own file: your trash. Restore it with nc_webdav_restore_from_trash.
@@ -1735,7 +1744,7 @@ def configure_webdav_tools(mcp: MCPServer):
             "owner": f"the folder {owner} shared",
             "collective": "the collective",
         }.get(where or "", "your files")
-        if status == 404:
+        if recovery == "absent":
             message = "No such file or folder; nothing was deleted."
         elif recovery == "unclear_delete":
             message = (
@@ -1780,7 +1789,7 @@ def configure_webdav_tools(mcp: MCPServer):
                 "Moved to your trash bin; restore it with nc_webdav_restore_from_trash."
             )
         return MoveToTrashResponse(
-            success=status == 404 or confirmed,
+            success=recovery == "absent" or confirmed,
             path=path,
             status_code=status,
             where=where,
@@ -1874,6 +1883,9 @@ def configure_webdav_tools(mcp: MCPServer):
                 result = await client.webdav.guarded_move(source_path, destination_path)
             except MoveRefusedError as e:
                 raise move_refusal(str(e)) from e
+            # Only a 201 is a guarded move that happened (the client reports
+            # everything else as unclear).
+            unclear = bool(result.get("unclear")) or result.get("status_code") != 201
         else:
             result = await client.webdav.move_resource(
                 source_path,
@@ -1881,10 +1893,10 @@ def configure_webdav_tools(mcp: MCPServer):
                 overwrite,
                 if_destination_match=if_destination_match,
             )
+            unclear = bool(result.get("unclear"))
         status_code = result.get("status_code")
         return MoveResourceResponse(
-            success=status_code not in _WEBDAV_CONFLICT_STATUSES
-            and not result.get("unclear"),
+            success=status_code not in _WEBDAV_CONFLICT_STATUSES and not unclear,
             status_code=status_code,
             message=result.get("message"),
             source_path=source_path,

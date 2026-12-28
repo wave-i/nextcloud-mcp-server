@@ -2031,34 +2031,53 @@ account may not delete it, or an answer from the server is unclear: not
 exactly one answer for exactly that path, a property missing from it, an empty
 owner, a file in the account's own files that belongs to someone else, a shared
 file without another owner, or a trash listing that cannot be read strictly
-before the delete. "Unclear" also covers the shape of the answer: anything but a
-207 multistatus, a second href, a second status or property list in one block, a
-status line that is not `HTTP/x.y NNN`, a property listed twice (in one block, or
-in two blocks with different statuses), parts a WebDAV answer does not have, an
-element inside an href, status or property value, an href on another server
-(only a local absolute path or the request's own origin is accepted), an answer
-without any block of properties, an empty file id or ETag, or a resource type
-other than none (a file) or exactly a collection (a folder).
+before the delete. "Unclear" means anything Nextcloud 34 does not send. The
+guards accept only what it does send, measured on 34.0.4 and read in its
+source:
+
+- a 207 multistatus whose responses hold one href and blocks of one property
+  list and one status;
+- hrefs as absolute paths (never a URL, also not one on this server);
+- status lines `HTTP/1.1 200 OK` or `HTTP/1.1 404 Not Found`, and for a file or
+  folder exactly one block, the 200, with exactly the seven properties asked
+  for;
+- an owner that is a Nextcloud user id (letters, digits, space, `_ . @ - '`, no
+  space at either end);
+- a decimal file id;
+- an ETag that is one lower-case hex value in double quotes (no `*`, no list,
+  no `W/`);
+- permissions as Nextcloud writes them (`S R M G D N V` in this order, then `W`
+  for a file or `CK` for a folder);
+- a resource type that is empty (a file) or one empty collection with nothing
+  else in it (a folder).
+
+Anything else refuses, with nothing sent: a value is never trimmed or cleaned
+first, and a real name with spaces at either end stays a real name.
 
 **The file deleted is the file looked at.** The first look records the file id,
 ETag, owner, mount type, permissions and kind. Right before the DELETE the path
-is looked at again; anything changed refuses, and a path gone by then is
-reported as nothing there (only a look may say so). A file is deleted with
+is looked at again; anything changed refuses, and a path gone at either look is
+reported as `recovery: absent` with no DELETE sent (only a look may say
+"nothing there"). For a folder the ETag counts too: it follows the folder's
+contents, so a file added or changed inside it during the checks refuses
+instead of going along unseen. A file is deleted with
 `If-Match` on the ETag of that look, so a file replaced in between is not
 deleted: Nextcloud 34 answers 412 and changes nothing, and that is refused too.
 Two gaps remain, measured on Nextcloud 34. A folder cannot carry the condition
-(Sabre answers 412 to any `If-Match` on a folder, even the right ETag), and a
-folder's ETag follows its contents, so for a folder only its id, owner, mount
-and kind are compared and a change in the moment between the second look and
-the DELETE is not caught. And Nextcloud can give a file overwritten within the
+(Sabre answers 412 to any `If-Match` on a folder, even the right ETag), so a
+change inside a folder in the moment between the second look and the DELETE is
+not caught. And Nextcloud can give a file overwritten within the
 same second the same ETag, so `If-Match` cannot tell those two versions apart
 (a file deleted and created again gets a new id, which the second look
 catches).
 
 **Sent once.** The DELETE is sent exactly once: no automatic resend after a
 timeout, 5xx, 423 or 429, since the first send may have landed and a resend
-could hit a file that took its place. Any answer but 200/204 (a 404 included),
-an error or no answer is `unclear_delete`.
+could hit a file that took its place. Any answer but 204 (what Nextcloud 34
+answers; a 200 or a 404 included), an error or no answer is `unclear_delete`,
+and so is a 412 to a folder, which is sent without a condition. The tool is not
+marked idempotent: a second call checks and deletes whatever is at the path by
+then, so after an unclear answer look at the path and the trash bin first.
 
 This does not promise that nothing is ever deleted for good. Nextcloud can still
 delete permanently in cases no client can see beforehand: an admin-set
@@ -2071,9 +2090,13 @@ mounted at), compared without edge slashes and in Unicode NFC. Then
 `entry_ids` holds that one entry and `recovery` is `confirmed`. Otherwise the
 answer has `success: false`, no `entry_ids`, and tells the agent to tell the
 user: `none` (no such entry; an entry for another file does not count),
-`ambiguous` (several), `unreadable` (the trash bin could not be read afterwards:
-the file was deleted, recovery is not confirmed) or `unclear_delete` (the DELETE
-got an answer other than 200/204, an error, or none). For a file in someone
+`ambiguous` (several), `unreadable` (the trash bin could not be read afterwards
+or not strictly: the file was deleted, recovery is not confirmed) or
+`unclear_delete` (the DELETE got an answer other than 204, an error, or none).
+The listing is read as strictly as a look: every block 200 or 404, the bin
+itself once, each entry once and named as Nextcloud names trash entries
+(`<name>.d<time>`), each original location a plain value or a 404 (the entry
+has none), never left out. For a file in someone
 else's share, a new entry in the account's own trash bin is the only sign it
 can see: whether the owner's copy is there cannot be checked from the account,
 and the answer says so. Keep `trashbin_size` unset, and note that the default
@@ -2097,8 +2120,12 @@ missing from it (`owner-id`, `mount-type`, `permissions`, `is-mount-root`,
 `fileid`, `getetag`, `resourcetype`), an empty owner, a path described as the
 account's own files that belongs to someone else, a path described as shared
 whose owner is this account or not named, or an answer of unclear shape (as for
-the trash above). Right before the MOVE the destination folder, the destination
-and then the source are looked at again; a change refuses. A file is moved with
+the trash above), or the destination folder is a file. Right before the MOVE
+the destination folder, the destination and then the source are looked at
+again; a change refuses. For the source that includes its ETag, also for a
+folder (a file added to it during the checks refuses the move). Other files may
+come and go in the destination folder, so its ETag is not compared. A file is
+moved with
 `If-Match` on its ETag and `Overwrite: F`; a 412 is explained by looking again
 (something now at the destination, or the source changed). Folders move without
 the condition, with the same gap as for the trash above. Allowed,

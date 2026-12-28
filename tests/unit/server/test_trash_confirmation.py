@@ -44,7 +44,8 @@ MISSING = "<d:status>HTTP/1.1 404 Not Found</d:status>"
 HOME = {"owner": "dot", "type": "", "perms": "RGDNVW", "root": "false"}
 SHARED = {"owner": "tim", "type": "shared", "perms": "SRGDNVW", "root": "false"}
 COLL = {"owner": "dot", "type": "collective", "perms": "RMGDNVW", "root": "false"}
-COLL_ROOT = {**COLL, "root": "true", "kind": "<d:collection/>"}
+# Folders carry CK where files carry W (DavUtil::getDavPermissions).
+COLL_ROOT = {**COLL, "perms": "RMGDNVCK", "root": "true", "kind": "<d:collection/>"}
 DIR = {**HOME, "perms": "RGDNVCK", "kind": "<d:collection/>"}
 
 TREE: dict[str, dict[str, str]] = {
@@ -56,7 +57,7 @@ TREE: dict[str, dict[str, str]] = {
     "folder x": DIR,
     "Grüße 100%.txt": HOME,
     ".Collectives/c": COLL_ROOT,
-    ".Collectives/c/Sub": {**COLL, "kind": "<d:collection/>"},
+    ".Collectives/c/Sub": {**COLL, "perms": "RMGDNVCK", "kind": "<d:collection/>"},
     ".Collectives/c/Sub/p.md": COLL,
 }
 
@@ -441,7 +442,7 @@ async def test_gone_at_the_second_look_means_nothing_was_there(mocker):
 
     result = await client.move_to_trash("A/notes.txt")
 
-    assert result == {"status_code": 404}
+    assert result == {"status_code": None, "recovery": "absent", "entry_ids": []}
     assert _deletes(client) == []
 
 
@@ -493,10 +494,20 @@ async def test_a_change_between_the_looks_refuses_the_delete(mocker, path, key, 
     assert _deletes(client) == []
 
 
-async def test_a_folder_whose_contents_changed_is_still_deleted(mocker):
+async def test_a_folder_whose_contents_changed_is_refused(mocker):
+    """A file added to the folder during the checks must not go with it."""
     later = {"folder x": {**DIR, "etag": "&quot;e2&quot;"}}
+    client = _client(mocker, [listing(BEFORE)], later=later)
+
+    with pytest.raises(FileTrashUnavailableError, match="changed while it was"):
+        await client.move_to_trash("folder x")
+
+    assert _deletes(client) == []
+
+
+async def test_an_unchanged_folder_is_deleted(mocker):
     after = {**BEFORE, "folder x.d2": "folder x"}
-    client = _client(mocker, [listing(BEFORE), listing(after)], later=later)
+    client = _client(mocker, [listing(BEFORE), listing(after)])
 
     result = await client.move_to_trash("folder x")
 

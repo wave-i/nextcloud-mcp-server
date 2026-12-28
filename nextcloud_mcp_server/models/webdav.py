@@ -458,7 +458,11 @@ class MoveToTrashResponse(BaseResponse):
 
     path: str = Field(description="The path that was moved to the trash")
     status_code: Optional[int] = Field(
-        None, description="HTTP status of the delete (404: nothing was there)"
+        None,
+        description=(
+            "HTTP status of the answer to the delete. None when no delete was "
+            "sent (recovery absent) or no answer came"
+        ),
     )
     where: Optional[Literal["own", "owner", "collective"]] = Field(
         None,
@@ -470,14 +474,18 @@ class MoveToTrashResponse(BaseResponse):
     )
     owner: Optional[str] = Field(None, description="Owner of the file")
     recovery: Optional[
-        Literal["confirmed", "none", "ambiguous", "unreadable", "unclear_delete"]
+        Literal[
+            "absent", "confirmed", "none", "ambiguous", "unreadable", "unclear_delete"
+        ]
     ] = Field(
         None,
         description=(
-            "confirmed: exactly one new entry in this account's trash has this "
-            "path as its original location. none: no such entry. ambiguous: "
-            "several. unreadable: the trash could not be read afterwards. "
-            "unclear_delete: the delete got an unclear answer or none"
+            "absent: nothing was at the path when it was looked at, no delete "
+            "was sent. confirmed: exactly one new entry in this account's "
+            "trash has this path as its original location. none: no such "
+            "entry. ambiguous: several. unreadable: the trash could not be read "
+            "afterwards. unclear_delete: the delete got an unclear answer or "
+            "none (a 404 to the delete itself included)"
         ),
     )
     entry_ids: list[str] = Field(

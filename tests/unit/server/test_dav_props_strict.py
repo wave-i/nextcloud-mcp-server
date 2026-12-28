@@ -301,13 +301,12 @@ def test_real_share_root_answer_reads_as_a_shared_folder():
     ("url", "href"),
     [
         (BASE + "from%20a", "/remote.php/dav/files/dot/from%20a/"),
-        (BASE + "x.txt", "http://nc/remote.php/dav/files/dot/x.txt"),
         (
             "/nextcloud" + BASE + "x.txt",
             "/nextcloud/remote.php/dav/files/dot/x.txt",
         ),
     ],
-    ids=["folder-trailing-slash", "absolute-href", "installed-in-a-subpath"],
+    ids=["folder-trailing-slash", "installed-in-a-subpath"],
 )
 def test_href_spellings_of_the_same_path_are_accepted(url, href):
     found = WebDAVClient._parse_mount_props(_response(url, _xml(href, TIM)))
@@ -330,12 +329,12 @@ def test_unclear_answers_are_refused(label, defect):
 @pytest.mark.parametrize(
     ("values", "reason"),
     [
-        ({**TIM, "owner-id": ""}, "empty owner"),
-        ({**TIM, "permissions": ""}, "empty permissions"),
+        ({**TIM, "owner-id": ""}, "no user id"),
+        ({**TIM, "permissions": ""}, "does not write"),
         ({**TIM, "is-mount-root": "yes"}, "mount-root flag"),
         ({**TIM, "is-mount-root": "True"}, "mount-root flag"),
-        ({**TIM, "fileid": ""}, "empty file id"),
-        ({**TIM, "getetag": ""}, "empty ETag"),
+        ({**TIM, "fileid": ""}, "no number"),
+        ({**TIM, "getetag": ""}, "plain quoted value"),
         ({**TIM, "resourcetype": "<d:collection/><d:x/>"}, "resource type"),
         ({**TIM, "resourcetype": "<oc:x/>"}, "resource type"),
         ({**TIM, "resourcetype": "file"}, "resource type"),
@@ -364,10 +363,18 @@ def test_empty_or_unclear_values_are_refused(values, reason):
     [
         ("remote.php/dav/files/dot/x.txt", "not absolute"),
         ("x.txt", "not absolute"),
-        ("http://other.example/remote.php/dav/files/dot/x.txt", "another server"),
-        ("//other.example/remote.php/dav/files/dot/x.txt", "another server"),
+        ("http://other.example/remote.php/dav/files/dot/x.txt", "full URL"),
+        ("//other.example/remote.php/dav/files/dot/x.txt", "full URL"),
+        # Sabre writes a path, never a URL, also for this server.
+        ("http://nc/remote.php/dav/files/dot/x.txt", "full URL"),
     ],
-    ids=["relative", "bare-name", "other-host", "scheme-relative-other-host"],
+    ids=[
+        "relative",
+        "bare-name",
+        "other-host",
+        "scheme-relative-other-host",
+        "own-host-as-url",
+    ],
 )
 def test_the_reader_itself_refuses_paths_not_on_this_server(href, reason):
     xml = _xml(href, TIM)
@@ -377,7 +384,7 @@ def test_the_reader_itself_refuses_paths_not_on_this_server(href, reason):
     assert answer is not None
 
     with pytest.raises(DavDescriptionError, match=reason):
-        _strict_dav_answer(answer, "http://nc")
+        _strict_dav_answer(answer)
 
 
 @pytest.mark.parametrize("count", [0, 2])
@@ -639,20 +646,37 @@ async def test_a_change_between_the_two_looks_refuses_the_move(
     assert _sent(client, "MOVE") == []
 
 
-async def test_a_folder_whose_contents_changed_still_moves(mocker):
-    # A folder's ETag follows its contents; only its identity must hold.
+def _folder_etag_changes(mocker, which: str):
+    """'own' and 'box' are folders; ``which`` gets a new ETag at its second look."""
     first = {"own": FOLDER, "box": FOLDER}
     looks: dict[str, int] = {}
 
     async def props(path: str):
         looks[path] = looks.get(path, 0) + 1
         found = first.get(path)
-        if found is not None and looks[path] > 1:
+        if found is not None and path == which and looks[path] > 1:
             return {**found, "etag": '"e2"'}
         return found
 
     client = _described(mocker, first)
     client._mount_props = mocker.AsyncMock(side_effect=props)
+    return client
+
+
+async def test_a_source_folder_whose_contents_changed_is_refused(mocker):
+    # A folder's ETag follows its contents: a file added while it is being
+    # checked must not go along unseen.
+    client = _folder_etag_changes(mocker, "own")
+
+    with pytest.raises(MoveRefusedError, match="the source 'own' changed"):
+        await client.guarded_move("own", "box/own")
+
+    assert _sent(client, "MOVE") == []
+
+
+async def test_a_destination_folder_whose_contents_changed_still_moves(mocker):
+    # Other files may come and go in the folder it moves into.
+    client = _folder_etag_changes(mocker, "box")
 
     await client.guarded_move("own", "box/own")
 
@@ -775,7 +799,7 @@ async def test_shared_delete_without_a_new_entry_is_not_a_success(mocker, switch
 
 async def test_collective_delete_without_a_new_entry_is_not_a_success(mocker):
     # Switch off: pages are allowed. No new entry -> not confirmed.
-    TREE["c"] = _values("dot", "collective", "RMGDNVCK", True)
+    TREE["c"] = _values("dot", "collective", "RMGDNVCK", True, folder=True)
     TREE["c/p.md"] = _values("dot", "collective", "RMGDNVW", False)
     try:
         client = _client(mocker)

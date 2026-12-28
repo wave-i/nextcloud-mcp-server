@@ -111,7 +111,12 @@ def _client(
                 raise _error(props)
             body = props
             if url.endswith("/.Collectives/c"):
-                body = _props(mount_type="collective", mount_root="true", folder=True)
+                body = _props(
+                    mount_type="collective",
+                    permissions="RMGDNVCK",
+                    mount_root="true",
+                    folder=True,
+                )
             # Like Nextcloud: one response whose href is the requested path.
             return httpx2.Response(
                 207,
@@ -210,12 +215,12 @@ async def test_refused_before_anything_is_deleted(
     assert _deletes(client) == []
 
 
-async def test_missing_path_is_404_and_deletes_nothing(mocker):
+async def test_missing_path_is_absent_and_deletes_nothing(mocker):
     client = _client(mocker, 404)
 
     result = await client.move_to_trash("gone.txt")
 
-    assert result == {"status_code": 404}
+    assert result == {"status_code": None, "recovery": "absent", "entry_ids": []}
     assert _deletes(client) == []
 
 
