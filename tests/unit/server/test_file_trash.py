@@ -51,7 +51,7 @@ def _props(
     return (
         '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" '
         'xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">'
-        "<d:response><d:href>/remote.php/dav/files/agent/x</d:href><d:propstat>"
+        "<d:response><d:href>@HREF@</d:href><d:propstat>"
         f"<d:prop><oc:owner-id>{owner}</oc:owner-id>"
         f"<nc:mount-type>{mount_type}</nc:mount-type>"
         f"<oc:permissions>{permissions}</oc:permissions>"
@@ -99,7 +99,12 @@ def _client(
         if method == "PROPFIND":
             if isinstance(props, int):
                 raise _error(props)
-            return mocker.Mock(status_code=207, content=props)
+            # Like Nextcloud: one response whose href is the requested path.
+            return httpx2.Response(
+                207,
+                content=props.replace(b"@HREF@", url.encode()),
+                request=httpx2.Request(method, "http://nc" + url),
+            )
         return mocker.Mock(status_code=204, content=b"")
 
     client._make_request = mocker.AsyncMock(side_effect=request)
@@ -277,7 +282,9 @@ async def test_tool_says_who_can_restore_a_shared_file(flags, tool_client, mocke
 
     result = await _server().call_tool(TOOL, {"path": "sdir/x.txt"})
 
-    assert "Only tim can restore it" in str(result)
+    assert "tim, should find it" in str(result)
+    assert "cannot be checked from here" in str(result)
+    assert "Only tim" not in str(result)
 
 
 async def test_tool_refusal_says_nothing_was_deleted(flags, tool_client, mocker):
@@ -331,7 +338,13 @@ async def test_collective_page_goes_to_its_trash_with_the_switch_off(
     flags, tool_client, mocker
 ):
     flags(False, False)
-    tool_client(_client(mocker, _props(mount_type="collective", permissions="RMGDNVW")))
+    tool_client(
+        _client(
+            mocker,
+            _props(mount_type="collective", permissions="RMGDNVW"),
+            after=[{"id": "x.md.d2", "trashbin_filename": "x.md"}],
+        )
+    )
 
     result = await _server().call_tool(TOOL, {"path": ".Collectives/c/x.md"})
 

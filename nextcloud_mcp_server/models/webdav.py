@@ -463,8 +463,9 @@ class MoveToTrashResponse(BaseResponse):
     where: Optional[Literal["own", "owner", "collective"]] = Field(
         None,
         description=(
-            "Whose trash it landed in: own (this account's), owner (the owner "
-            "of the shared folder), collective (the collective's page trash)"
+            "Whose trash it should land in: own (this account's), owner (the "
+            "owner of the shared folder; not checkable from here), collective "
+            "(the collective's page trash)"
         ),
     )
     owner: Optional[str] = Field(None, description="Owner of the file")

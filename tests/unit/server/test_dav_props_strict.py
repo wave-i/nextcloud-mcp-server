@@ -1,0 +1,469 @@
+"""The move and trash guards act only on a clear description of a path.
+
+``WebDAVClient._mount_props`` reads owner, mount type, permissions and the
+mount-root flag. A property the server leaves out, or lists in its 404 block,
+must not count as an empty value: an empty mount type means "this account's
+own files", and two empty owners would compare equal. So the answer must be
+exactly one response, about exactly the requested path, with all four
+properties in one 200 block. Anything else refuses before a MOVE or a DELETE is
+sent. A side described as the account's own files must name the account as
+owner, and the trash tool never states the owner's copy of a shared file as
+certain.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import unquote
+
+import httpx2
+import pytest
+from nextcloud_client.webdav import (
+    DavDescriptionError,
+    FileTrashUnavailableError,
+    MoveRefusedError,
+    WebDAVClient,
+)
+
+from nextcloud_mcp_server.config import _DEFAULTS, _reload_config, set_override
+from nextcloud_mcp_server.errors import NextcloudMCPServer
+from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+
+pytestmark = pytest.mark.unit
+
+OC = "http://owncloud.org/ns"
+NC = "http://nextcloud.org/ns"
+PROPS = (
+    ("owner-id", "oc"),
+    ("mount-type", "nc"),
+    ("permissions", "oc"),
+    ("is-mount-root", "nc"),
+)
+NAMES = [name for name, _ in PROPS]
+BASE = "/remote.php/dav/files/dot/"
+
+# Nextcloud 34's answer for a file in the account's own files, as sent
+# (only the namespace declarations moved to the root element): mount-type is
+# present and empty.
+REAL_HOME_FILE = (
+    b'<?xml version="1.0"?>\n<d:multistatus xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" '
+    b'xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">'
+    b"<d:response><d:href>/remote.php/dav/files/dot/own%20file.txt</d:href>"
+    b"<d:propstat><d:prop><oc:owner-id>dot</oc:owner-id><nc:mount-type></nc:mount-type>"
+    b"<oc:permissions>RGDNVW</oc:permissions><nc:is-mount-root>false</nc:is-mount-root>"
+    b"</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+    b"</d:multistatus>"
+)
+
+
+def _xml(
+    href: str,
+    values: dict[str, str],
+    *,
+    absent: str | None = None,
+    in_404: str | None = None,
+    responses: int = 1,
+    ok_blocks: int = 1,
+    twice: str | None = None,
+) -> bytes:
+    """A multistatus answer, with one defect switched on by keyword."""
+
+    def element(name: str, prefix: str, text: str = "") -> str:
+        return f"<{prefix}:{name}>{text}</{prefix}:{name}>"
+
+    ok = "".join(
+        element(name, prefix, values[name])
+        for name, prefix in PROPS
+        if name not in (absent, in_404)
+    )
+    if twice:
+        prefix = dict(PROPS)[twice]
+        ok += element(twice, prefix, values[twice])
+    blocks = (
+        f"<d:propstat><d:prop>{ok}</d:prop>"
+        "<d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+    ) * ok_blocks
+    if in_404:
+        prefix = dict(PROPS)[in_404]
+        blocks += (
+            f"<d:propstat><d:prop><{prefix}:{in_404}/></d:prop>"
+            "<d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>"
+        )
+    one = f"<d:response><d:href>{href}</d:href>{blocks}</d:response>"
+    return (
+        f'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="{OC}" '
+        f'xmlns:nc="{NC}">{one * responses}</d:multistatus>'
+    ).encode()
+
+
+def _response(url: str, content: bytes) -> httpx2.Response:
+    return httpx2.Response(
+        207, content=content, request=httpx2.Request("PROPFIND", "http://nc" + url)
+    )
+
+
+def _values(owner: str, mount_type: str, permissions: str, root: bool) -> dict:
+    return {
+        "owner-id": owner,
+        "mount-type": mount_type,
+        "permissions": permissions,
+        "is-mount-root": "true" if root else "false",
+    }
+
+
+OWN = _values("dot", "", "RGDNVCK", False)
+TIM = _values("tim", "shared", "SRGDNVCK", False)
+TIM_ROOT = _values("tim", "shared", "SRGDNVCK", True)
+
+# What the made-up server holds, by decoded path under the user's DAV root.
+TREE: dict[str, dict[str, str]] = {
+    "": _values("dot", "", "GDNVCK", False),
+    "own.txt": OWN,
+    "own": OWN,
+    "tim": TIM_ROOT,
+    "tim/a.txt": TIM,
+    "tim2": TIM_ROOT,
+}
+
+DEFECTS: list[tuple[str, dict[str, Any]]] = [
+    *[(f"{name}-absent", {"absent": name}) for name in NAMES],
+    *[(f"{name}-in-404", {"in_404": name}) for name in NAMES],
+    ("two-responses", {"responses": 2}),
+    ("two-200-blocks", {"ok_blocks": 2}),
+    ("owner-twice", {"twice": "owner-id"}),
+    ("other-href", {"href": BASE + "elsewhere.txt"}),
+]
+
+
+def _not_found(url: str) -> httpx2.HTTPStatusError:
+    request = httpx2.Request("PROPFIND", "http://nc" + url)
+    return httpx2.HTTPStatusError(
+        "404", request=request, response=httpx2.Response(404, request=request)
+    )
+
+
+def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
+    """A real WebDAVClient whose PROPFINDs are answered from TREE."""
+    client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "dot")
+    client._ensure_principal_id = mocker.AsyncMock()
+    client._transfer_resource = mocker.AsyncMock(return_value={"status_code": 201})
+    before = [{"id": "old.d1", "trashbin_filename": "old"}]
+    client.list_trash = mocker.AsyncMock(
+        side_effect=[
+            before,
+            before + [{"id": "a.txt.d2", "trashbin_filename": "a.txt"}],
+        ]
+    )
+
+    async def request(method, url, **kwargs):
+        if method == "PROPFIND" and "/trashbin/" in url:
+            return httpx2.Response(
+                207, request=httpx2.Request(method, "http://nc" + url)
+            )
+        if method == "PROPFIND":
+            path = unquote(url[len(BASE) :]).rstrip("/")
+            if path not in TREE:
+                raise _not_found(url)
+            options = dict(defect or {}) if path == broken else {}
+            href = options.pop("href", url)
+            return _response(url, _xml(href, TREE[path], **options))
+        return httpx2.Response(204, request=httpx2.Request(method, "http://nc" + url))
+
+    client._make_request = mocker.AsyncMock(side_effect=request)
+    return client
+
+
+def _sent(client, method: str) -> list:
+    return [c for c in client._make_request.await_args_list if c.args[0] == method]
+
+
+# --- the reader ---------------------------------------------------------------
+
+
+def test_real_home_file_answer_reads_as_own_files():
+    url = BASE + "own%20file.txt"
+
+    found = WebDAVClient._parse_mount_props(_response(url, REAL_HOME_FILE))
+
+    assert found == {
+        "owner": "dot",
+        "mount_type": "",
+        "permissions": "RGDNVW",
+        "mount_root": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("url", "href"),
+    [
+        (BASE + "from%20a", "/remote.php/dav/files/dot/from%20a/"),
+        (BASE + "x.txt", "http://nc/remote.php/dav/files/dot/x.txt"),
+        (
+            "/nextcloud" + BASE + "x.txt",
+            "/nextcloud/remote.php/dav/files/dot/x.txt",
+        ),
+    ],
+    ids=["folder-trailing-slash", "absolute-href", "installed-in-a-subpath"],
+)
+def test_href_spellings_of_the_same_path_are_accepted(url, href):
+    found = WebDAVClient._parse_mount_props(_response(url, _xml(href, TIM)))
+
+    assert found["owner"] == "tim"
+
+
+@pytest.mark.parametrize(("label", "defect"), DEFECTS, ids=[d[0] for d in DEFECTS])
+def test_unclear_answers_are_refused(label, defect):
+    url = BASE + "x.txt"
+    options = dict(defect)
+    href = options.pop("href", url)
+
+    with pytest.raises(DavDescriptionError):
+        WebDAVClient._parse_mount_props(_response(url, _xml(href, TIM, **options)))
+
+
+@pytest.mark.parametrize(
+    ("values", "reason"),
+    [
+        ({**TIM, "owner-id": ""}, "empty owner"),
+        ({**TIM, "permissions": ""}, "empty permissions"),
+        ({**TIM, "is-mount-root": "yes"}, "mount-root flag"),
+    ],
+    ids=["empty-owner", "empty-permissions", "unclear-root-flag"],
+)
+def test_empty_or_unclear_values_are_refused(values, reason):
+    url = BASE + "x.txt"
+
+    with pytest.raises(DavDescriptionError, match=reason):
+        WebDAVClient._parse_mount_props(_response(url, _xml(url, values)))
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_anything_but_one_response_is_refused(count):
+    url = BASE + "x.txt"
+
+    with pytest.raises(DavDescriptionError, match=f"{count} answers"):
+        WebDAVClient._parse_mount_props(_response(url, _xml(url, TIM, responses=count)))
+
+
+def test_an_answer_without_its_request_is_refused():
+    response = httpx2.Response(207, content=_xml(BASE + "x.txt", TIM))
+
+    with pytest.raises(DavDescriptionError, match="request"):
+        WebDAVClient._parse_mount_props(response)
+
+
+def test_unclear_description_is_a_value_error():
+    assert issubclass(DavDescriptionError, ValueError)
+
+
+# --- the move -----------------------------------------------------------------
+
+
+async def test_the_clear_tree_allows_the_move(mocker):
+    client = _client(mocker)
+
+    await client.guarded_move("tim/a.txt", "tim2/a.txt")
+
+    client._transfer_resource.assert_awaited_once()
+
+
+@pytest.mark.parametrize("side", ["tim/a.txt", "tim2"], ids=["source", "dest-folder"])
+@pytest.mark.parametrize(("label", "defect"), DEFECTS, ids=[d[0] for d in DEFECTS])
+async def test_unclear_side_refuses_the_move(mocker, side, label, defect):
+    client = _client(mocker, broken=side, defect=defect)
+
+    with pytest.raises(MoveRefusedError, match="did not clearly describe"):
+        await client.guarded_move("tim/a.txt", "tim2/a.txt")
+
+    client._transfer_resource.assert_not_awaited()
+
+
+async def test_unclear_answer_about_the_destination_itself_refuses(mocker):
+    # The destination should be free (404); an unclear 207 must not pass.
+    TREE["tim2/a.txt"] = TIM
+    try:
+        client = _client(mocker, broken="tim2/a.txt", defect={"responses": 2})
+        with pytest.raises(MoveRefusedError, match="did not clearly describe"):
+            await client.guarded_move("tim/a.txt", "tim2/a.txt")
+    finally:
+        del TREE["tim2/a.txt"]
+
+    client._transfer_resource.assert_not_awaited()
+
+
+def _described(mocker, tree: dict[str, dict[str, Any] | None]) -> Any:
+    """A client whose descriptions come straight from ``tree``."""
+    client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "dot")
+    client._ensure_principal_id = mocker.AsyncMock()
+    client._transfer_resource = mocker.AsyncMock(return_value={"status_code": 201})
+
+    async def props(path: str):
+        return tree.get(path)
+
+    client._mount_props = mocker.AsyncMock(side_effect=props)
+    return client
+
+
+def _p(owner: str, mount_type: str, root: bool = False) -> dict[str, Any]:
+    perms = "SRGDNVCK" if mount_type == "shared" else "RGDNVCK"
+    return {
+        "owner": owner,
+        "mount_type": mount_type,
+        "permissions": perms,
+        "mount_root": root,
+    }
+
+
+@pytest.mark.parametrize(
+    ("tree", "source", "destination", "reason"),
+    [
+        (
+            {"s/a.txt": _p("", "shared"), "t": _p("", "shared", True)},
+            "s/a.txt",
+            "t/a.txt",
+            "owner of 's/a.txt' or of the destination folder is unknown",
+        ),
+        (
+            {"s/a.txt": _p("tim", "shared"), "t": _p("", "shared", True)},
+            "s/a.txt",
+            "t/a.txt",
+            "unknown",
+        ),
+        (
+            {"a.txt": _p("tim", ""), "own": _p("dot", "")},
+            "a.txt",
+            "own/a.txt",
+            "described as this account's own files but belongs to tim",
+        ),
+        (
+            {"a.txt": _p("dot", ""), "own": _p("tim", "")},
+            "a.txt",
+            "own/a.txt",
+            "destination folder 'own' is described as this account's own files",
+        ),
+    ],
+    ids=[
+        "both-owners-empty",
+        "destination-owner-empty",
+        "home-source-foreign-owner",
+        "home-destination-foreign-owner",
+    ],
+)
+async def test_owner_checks_refuse_the_move(mocker, tree, source, destination, reason):
+    client = _described(mocker, tree)
+
+    with pytest.raises(MoveRefusedError, match=reason):
+        await client.guarded_move(source, destination)
+
+    client._transfer_resource.assert_not_awaited()
+
+
+# --- the trash ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("label", "defect"), DEFECTS, ids=[d[0] for d in DEFECTS])
+async def test_unclear_description_refuses_the_delete(mocker, label, defect):
+    client = _client(mocker, broken="tim/a.txt", defect=defect)
+
+    with pytest.raises(FileTrashUnavailableError, match="did not clearly describe"):
+        await client.move_to_trash("tim/a.txt")
+
+    assert _sent(client, "DELETE") == []
+
+
+@pytest.mark.parametrize(
+    ("values", "reason"),
+    [
+        (_values("tim", "", "RGDNVW", False), "own file but belongs to tim"),
+        (_values("dot", "shared", "SRGDNVW", False), "owner is this account"),
+    ],
+    ids=["home-file-foreign-owner", "shared-file-own-owner"],
+)
+async def test_owner_checks_refuse_the_delete(mocker, values, reason):
+    TREE["odd.txt"] = values
+    try:
+        client = _client(mocker)
+        with pytest.raises(FileTrashUnavailableError, match=reason):
+            await client.move_to_trash("odd.txt")
+    finally:
+        del TREE["odd.txt"]
+
+    assert _sent(client, "DELETE") == []
+
+
+# --- what the tool says -------------------------------------------------------
+
+
+@pytest.fixture
+def switch_on():
+    for key in ("MCP_DISABLE_DESTRUCTIVE_TOOLS", "MCP_ALLOW_FILE_TRASH"):
+        set_override(key, True)
+    _reload_config()
+    yield
+    for key in ("MCP_DISABLE_DESTRUCTIVE_TOOLS", "MCP_ALLOW_FILE_TRASH"):
+        set_override(key, _DEFAULTS[key.lower()])
+    _reload_config()
+
+
+async def _trash_via_tool(mocker, client, path: str) -> dict[str, Any]:
+    mocker.patch(
+        "nextcloud_mcp_server.server.webdav.get_client",
+        mocker.AsyncMock(return_value=mocker.MagicMock(webdav=client)),
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.server.webdav.get_excluded_file_paths",
+        mocker.AsyncMock(return_value=set()),
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        return_value=mocker.MagicMock(enable_login_flow=False),
+    )
+    mcp = NextcloudMCPServer("test")
+    configure_webdav_tools(mcp)
+    result = await mcp.call_tool("nc_webdav_move_to_trash", {"path": path})
+    structured = result[1] if isinstance(result, tuple) else result.structured_content
+    return structured
+
+
+async def test_shared_delete_with_a_new_entry_does_not_claim_the_owners_copy(
+    mocker, switch_on
+):
+    client = _client(mocker)
+
+    answer = await _trash_via_tool(mocker, client, "tim/a.txt")
+
+    assert answer["success"] is True
+    assert answer["where"] == "owner"
+    assert "tim, should find it" in answer["message"]
+    assert "cannot be checked from here" in answer["message"]
+    assert "Only tim" not in answer["message"]
+
+
+async def test_shared_delete_without_a_new_entry_is_not_a_success(mocker, switch_on):
+    client = _client(mocker)
+    before = [{"id": "old.d1", "trashbin_filename": "old"}]
+    client.list_trash = mocker.AsyncMock(side_effect=[before, before])
+
+    answer = await _trash_via_tool(mocker, client, "tim/a.txt")
+
+    assert answer["success"] is False
+    assert answer["entry_ids"] == []
+    assert "Tell the user" in answer["message"]
+    assert "the folder tim shared" in answer["message"]
+    assert "should find it" not in answer["message"]
+
+
+async def test_collective_delete_without_a_new_entry_is_not_a_success(mocker):
+    # Switch off: pages are allowed. No new entry -> not confirmed.
+    TREE["c/p.md"] = _values("dot", "collective", "RMGDNVW", False)
+    try:
+        client = _client(mocker)
+        before = [{"id": "old.d1", "trashbin_filename": "old"}]
+        client.list_trash = mocker.AsyncMock(side_effect=[before, before])
+        answer = await _trash_via_tool(mocker, client, "c/p.md")
+    finally:
+        del TREE["c/p.md"]
+
+    assert answer["success"] is False
+    assert "gone from the collective" in answer["message"]
+    assert "Tell the user" in answer["message"]

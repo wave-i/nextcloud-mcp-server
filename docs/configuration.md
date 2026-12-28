@@ -2017,21 +2017,30 @@ With both set, `nc_webdav_move_to_trash` stays listed;
 never empties or deletes from a trash bin. Where a delete lands (verified on
 Nextcloud 34, Collectives 4.7):
 
-| Target | Lands in | Who can restore |
+| Target | Should land in | Who can restore |
 |---|---|---|
 | the account's own file or folder | its own trash bin | the account (`nc_webdav_restore_from_trash`) |
-| inside a folder someone shared with it | the owner's trash bin, plus a copy in its own | the owner only; restoring the copy is refused (403) |
+| inside a folder someone shared with it | the owner's trash bin (not checkable from the account), plus a copy in its own | the owner only; restoring the copy is refused (403) |
 | a Collectives page file | refused while the switch is on (pages have their own trash tool, `collectives_trash_page`) | — |
 
 It is refused, before anything is deleted, when the account has no files trash
 bin, the path is the root of a share or a collective (a DELETE there only
 removes it from the account's files), the storage is external, federated or a
-group folder (whose trash depends on settings the client cannot read), or the
-account may not delete it. Nextcloud can still delete permanently in cases no
-client can see beforehand: an admin-set `files_trashbin trashbin_size` smaller
-than the file, a failed trash database write, a server-side encryption error.
-So the trash bin is read again afterwards, and the answer says if the file is
-not there. Keep `trashbin_size` unset, and note that the default
+group folder (whose trash depends on settings the client cannot read), the
+account may not delete it, or the server's description of the path is unclear:
+not exactly one answer for exactly that path, a property missing from it, an
+empty owner, a file in the account's own files that belongs to someone else, or
+a shared file without another owner.
+
+This does not promise that nothing is ever deleted for good. Nextcloud can still
+delete permanently in cases no client can see beforehand: an admin-set
+`files_trashbin trashbin_size` smaller than the file, a failed trash database
+write, a server-side encryption error. So the account's trash bin is read again
+afterwards. If no new entry shows there, the answer has `success: false` and
+tells the agent to tell the user. For a file in someone else's share, a new
+entry in the account's own trash bin is the only sign it can see: whether the
+owner's copy is there cannot be checked from the account, and the answer says
+so. Keep `trashbin_size` unset, and note that the default
 `trashbin_retention_obligation` (`auto`) may purge the trash bin early when
 space runs low.
 
@@ -2045,7 +2054,12 @@ exist or cannot be read, the destination already exists (and the MOVE itself
 carries `Overwrite: F`), the source or destination folder is in a collective,
 the source is the root of a share or a collective, a file from a folder someone
 shared would go into the account's own files or into a folder another person
-shared, or either side is external, federated or group-folder storage. Allowed:
+shared, or either side is external, federated or group-folder storage. It is
+also refused when the server's description of the source, the destination or
+its folder is unclear: not exactly one answer for exactly that path, a property
+missing from it (`owner-id`, `mount-type`, `permissions`, `is-mount-root`), an
+empty owner, or a path described as the account's own files that belongs to
+someone else. Allowed:
 renaming in place, moving within a share or between folders shared by the same
 person, own files into a share, own to own. Paths are checked and moved in one
 cleaned spelling (no `..`, `.` or empty segments), so double or trailing

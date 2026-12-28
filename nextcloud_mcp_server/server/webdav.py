@@ -1683,18 +1683,24 @@ def configure_webdav_tools(mcp: MCPServer):
     @require_scopes("files.write")
     @instrument_tool
     async def nc_webdav_move_to_trash(path: str, ctx: Context) -> MoveToTrashResponse:
-        """Move a file or folder into Nextcloud's trash bin, never deleting it for good.
+        """Delete a file or folder only where Nextcloud puts it into a trash bin.
 
         Refused, with nothing changed, where Nextcloud would not keep it in a
         trash bin: no trash bin for this account, the root of a share or a
         collective (that only removes it from this account), external or
-        federated storage, group folders, or no permission to delete.
+        federated storage, group folders, no permission to delete, or an
+        unclear answer from the server about whose file it is.
 
-        Where it lands:
+        Nextcloud can still delete for good in cases no client sees
+        beforehand (a size limit on the trash bin, a failed database write, an
+        encryption error). So the trash bin is read again afterwards: if no new
+        entry shows, success is False and the message says to tell the user.
+
+        Where it should land:
         * your own file: your trash. Restore it with nc_webdav_restore_from_trash.
-        * inside a folder someone shared with you: the owner's trash. Only the
-          owner can restore it (in Nextcloud, Deleted files). The copy in your
-          own trash cannot be restored by you.
+        * inside a folder someone shared with you: the owner's trash, which
+          cannot be checked from here. The copy in your own trash cannot be
+          restored by you.
         * a Collectives page file: the collective's page trash. On a server
           that keeps deletes a human action, pages are refused here: use the
           Collectives tools.
@@ -1721,27 +1727,36 @@ def configure_webdav_tools(mcp: MCPServer):
         found = bool(result.get("entry_ids"))
         if status == 404:
             message = "No such file or folder; nothing was deleted."
+        elif not found:
+            gone_from = {
+                "owner": f"the folder {owner} shared",
+                "collective": "the collective",
+            }.get(where or "", "your files")
+            message = (
+                f"It is gone from {gone_from}, but no new entry shows in your "
+                "trash bin afterwards, so it could not be confirmed that it can "
+                "be restored: Nextcloud may have deleted it permanently. Tell "
+                "the user."
+            )
         elif where == "owner":
             message = (
-                f"Moved to the trash bin of its owner, {owner}. Only {owner} can "
-                "restore it, in Nextcloud under Deleted files."
+                f"Nextcloud put it into the trash. Its owner, {owner}, should find "
+                "it in their trash bin (Deleted files in Nextcloud), but that "
+                "cannot be checked from here. The copy in your own trash bin "
+                "cannot be restored by you."
             )
         elif where == "collective":
             message = (
-                "Moved to the collective's page trash; it can be restored there "
-                "(collectives_restore_page or the Collectives app)."
-            )
-        elif found:
-            message = (
-                "Moved to your trash bin; restore it with nc_webdav_restore_from_trash."
+                "Nextcloud put it into the trash. It should be in the collective's "
+                "page trash (collectives_restore_page or the Collectives app), but "
+                "that cannot be checked from here."
             )
         else:
             message = (
-                "Deleted, but it does not show in your trash bin afterwards: "
-                "Nextcloud may have deleted it permanently. Tell the user."
+                "Moved to your trash bin; restore it with nc_webdav_restore_from_trash."
             )
         return MoveToTrashResponse(
-            success=status == 404 or where != "own" or found,
+            success=status == 404 or found,
             path=path,
             status_code=status,
             where=where,
@@ -1798,8 +1813,9 @@ def configure_webdav_tools(mcp: MCPServer):
         refused too), the source or destination is in a collective, the source
         is the root of a share or a collective, a file from a folder someone
         shared would move into this account's own files or into another
-        person's share, or either side is external, federated or group-folder
-        storage. Renaming in place, moving within a share or between folders
+        person's share, either side is external, federated or group-folder
+        storage, or the server's description of either side is unclear.
+        Renaming in place, moving within a share or between folders
         shared by the same person, own files into a share, and own to own are
         fine.
         """
