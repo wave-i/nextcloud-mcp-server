@@ -868,15 +868,15 @@ class _DuplicateTrashIdError(DavDescriptionError):
     """The trash listing names one id twice (see :meth:`_trash_snapshot`)."""
 
 
-def _same_trash_name(one: str, other: str) -> bool:
-    """Whether deletes of these two names in one second get one trash name.
+def _trash_key(path: str) -> str:
+    """The trash name a delete of ``path`` gets, up to its second.
 
-    The shortening cuts by the length of ``<name>.d<second>``; every second
-    until the year 2286 has ten digits, so one such second decides for all.
+    Two deletes in one second collide exactly when their keys are equal. The
+    shortening cuts by the length of ``<name>.d<second>``; every second until
+    the year 2286 has ten digits, so one such second decides for all.
     """
-    return _nc_trash_filename(one, 1_000_000_000) == _nc_trash_filename(
-        other, 1_000_000_000
-    )
+    name = unicodedata.normalize("NFC", path.rsplit("/", 1)[-1])
+    return _nc_trash_filename(name, 1_000_000_000)
 
 
 def _trash_help(error: BaseException) -> str:
@@ -916,10 +916,12 @@ class _TrashState:
     earlier than any trash entry this process's operations can have made, read
     after they ended. ``time_unclear``: the last one ended but no clear time
     was read after it, so the next takes the second of its first read.
-    ``pending``: per Nextcloud user, one that got no answer and may still be
-    carried out, so no delete of that user's that could get the same trash
-    name goes out until it is clear
-    (see :meth:`WebDAVClient._settle_pending`). All of it lives in memory: a
+    ``pending``: per Nextcloud user and trash name (:func:`_trash_key`), a
+    delete that got no answer and may still be carried out, so no delete of
+    that user's that could get the same trash name goes out until it is
+    clear (see :meth:`WebDAVClient._settle_pending`). There is at most one
+    per trash name, since that name is held back; other names go ahead and
+    may add their own. All of it lives in memory: a
     restart of the process forgets it.
     """
 
@@ -927,7 +929,7 @@ class _TrashState:
         self.lock = anyio.Lock()
         self.floor = 0
         self.time_unclear = False
-        self.pending: dict[str, _Pending] = {}
+        self.pending: dict[str, dict[str, _Pending]] = {}
 
 
 # One per event loop: an anyio lock belongs to the loop that runs it.
@@ -1874,6 +1876,7 @@ class WebDAVClient(BaseNextcloudClient):
         overwrite: bool = False,
         *,
         if_destination_match: Optional[str] = None,
+        send_once: bool = False,
     ) -> Dict[str, Any]:
         """Shared implementation of WebDAV MOVE and COPY.
 
@@ -1881,6 +1884,11 @@ class WebDAVClient(BaseNextcloudClient):
         normalisation, header construction, the destination precondition and the
         conflict mapping are identical, so they live here rather than being
         maintained (and drifting) in two places.
+
+        ``send_once``: no retry, and a 5xx answer or a request that was sent
+        but got no answer is returned as ``unclear`` (it may have been carried
+        out: a retry would then meet our own copy). A request that certainly
+        never reached the server still raises.
         """
         await self._ensure_principal_id()
         source_webdav_path = self._webdav_path(source_path)
@@ -1911,11 +1919,23 @@ class WebDAVClient(BaseNextcloudClient):
             )
         try:
             response = await self._make_request(
-                method, source_webdav_path, headers=headers
+                method,
+                source_webdav_path,
+                headers=headers,
+                **({"send_once": True} if send_once else {}),
             )
         except HTTPStatusError as e:
             response = e.response
+        except _NOT_SENT:
+            raise
         except Exception as e:
+            if send_once:
+                return {
+                    "status_code": None,
+                    "unclear": True,
+                    "message": f"Nextcloud did not answer the {method} "
+                    f"({type(e).__name__})",
+                }
             logger.error(
                 "Unexpected error on %s from '%s' to '%s': %s",
                 method,
@@ -1924,6 +1944,13 @@ class WebDAVClient(BaseNextcloudClient):
                 e,
             )
             raise
+        if send_once and response.status_code >= 500:
+            return {
+                "status_code": response.status_code,
+                "unclear": True,
+                "message": f"Nextcloud answered the {method} with "
+                f"{response.status_code}",
+            }
         return self._transfer_outcome(
             method, source_path, destination_path, if_destination_match, response
         )
@@ -2013,6 +2040,7 @@ class WebDAVClient(BaseNextcloudClient):
         overwrite: bool = False,
         *,
         if_destination_match: Optional[str] = None,
+        send_once: bool = False,
     ) -> Dict[str, Any]:
         """Copy a resource (file or directory) via WebDAV COPY.
 
@@ -2034,8 +2062,12 @@ class WebDAVClient(BaseNextcloudClient):
                 always fails it with 412; and an ``If:`` condition naming a URI
                 that does not exist yields **404, not 412**.
 
+            send_once: Send once, never again: a 5xx or a missing answer is
+                returned with ``unclear`` True, since the copy may have been
+                made.
+
         Returns:
-            Dict with status_code and optional message
+            Dict with status_code and optional message (and ``unclear``)
         """
         return await self._transfer_resource(
             "COPY",
@@ -2043,6 +2075,7 @@ class WebDAVClient(BaseNextcloudClient):
             destination_path,
             overwrite,
             if_destination_match=if_destination_match,
+            send_once=send_once,
         )
 
     async def search_files(
@@ -4543,11 +4576,15 @@ class WebDAVClient(BaseNextcloudClient):
             ) from e
         except BaseException:
             if pending is not None:
-                state.pending[self.username] = pending
+                self._mark_pending(state, pending)
             raise
         if answer.status_code >= 500 and pending is not None:
-            state.pending[self.username] = pending
+            self._mark_pending(state, pending)
         return answer
+
+    def _mark_pending(self, state: "_TrashState", pending: "_Pending") -> None:
+        """Keep ``pending`` beside this user's other unclear deletes."""
+        state.pending.setdefault(self.username, {})[_trash_key(pending.path)] = pending
 
     @staticmethod
     def _after_send(
@@ -4588,10 +4625,10 @@ class WebDAVClient(BaseNextcloudClient):
         deletes whatever folder is there. Raises
         :class:`FileTrashUnavailableError` otherwise.
         """
-        pending = state.pending.get(self.username)
-        if pending is None or not _same_trash_name(
-            name, unicodedata.normalize("NFC", pending.path.rsplit("/", 1)[-1])
-        ):
+        mine = state.pending.get(self.username, {})
+        key = _trash_key(name)
+        pending = mine.get(key)
+        if pending is None:
             return
         try:
             found, _ = await self._mount_look(pending.path)
@@ -4603,7 +4640,9 @@ class WebDAVClient(BaseNextcloudClient):
                 pending.conditional
                 and (found["fileid"], found["etag"]) != (pending.fileid, pending.etag)
             ):
-                del state.pending[self.username]
+                del mine[key]
+                if not mine:
+                    del state.pending[self.username]
                 # It has ended: the next read of the bin sets the floor.
                 state.time_unclear = True
                 return

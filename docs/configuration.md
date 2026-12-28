@@ -1952,6 +1952,10 @@ allowed, and the request carries `Overwrite: F`, so a file that appears at the
 destination at the last moment makes Nextcloud answer 412 and is not replaced.
 The refusal for a copy says: if a file with that name is already there, choose
 another name, or ask the user whether the old one should go to the trash first.
+A copy is sent only once while the switch is on (a move already is). After a
+5xx or no answer it is reported as unclear, with the advice to look at the
+destination: a gateway's 502, 503 or 504 does not prove Nextcloud did nothing,
+and a second try would meet the copy the first one made.
 Editing an existing file with `nc_webdav_write_file` (with its etag) is not
 affected.
 
@@ -2103,14 +2107,16 @@ user whose trash name could be the same (the same file name, or one that
 Nextcloud shortens to the same name), until a look shows the lost one can no
 longer land: the path is gone, or, for a file (sent with its version as
 condition), another file or another version is there. Deletes of other names
-go ahead: they cannot displace each other in the trash bin. Once it is clear,
+go ahead: they cannot displace each other in the trash bin, and if one of them
+gets no answer too, it is noted beside the first, under its own name. Each
+clears on its own. Once one is clear,
 the time of the lost delete counts as unclear, so the next delete waits past
 the second of a fresh trash listing (the file can be gone before its trash
 entry is written). A folder is sent without a condition, so for a folder only
 "gone" clears it, and "gone" does not prove the lost delete took it: someone
 may have moved it away, and a lost DELETE can still land later on a folder of
-that name that took its place. Nothing on the connector's side can stop that. The refusal says what a person can do: look at
-the path and at Deleted files in the Nextcloud Files app. A request that never
+that name that took its place. Nothing on the connector's side can stop that. The
+refusal says what a person can do: look at the path and at Deleted files in the Nextcloud Files app. A request that never
 reached Nextcloud (no connection) is a refusal with nothing changed and is not
 noted. The note lives in the connector's memory: a restart forgets it, and
 with it the time of the last delete below, while a lost delete from before the

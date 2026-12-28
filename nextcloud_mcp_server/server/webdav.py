@@ -1945,6 +1945,9 @@ def configure_webdav_tools(mcp: MCPServer):
         refused before anything is sent. If a file with that name is already
         there, choose another name, or ask the user whether the old one should
         go to the trash first.
+        The copy is then sent only once: after a 5xx or no answer the result
+        is unclear (``success`` False) and says to look at the destination,
+        since the copy may have been made.
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and either
         the source or destination path (or one of their ancestor folders)
@@ -1989,15 +1992,25 @@ def configure_webdav_tools(mcp: MCPServer):
         # An overwrite replaces the destination, deleting what is inside it.
         policy.check_contents(destination_path)
 
+        switched = destructive_tools_disabled()
         result = await client.webdav.copy_resource(
             source_path,
             destination_path,
             overwrite,
             if_destination_match=if_destination_match,
+            # With the switch nothing may be sent twice: a resend after a
+            # gateway's 5xx would meet our own copy and read as "already there".
+            send_once=switched,
         )
         status_code = result.get("status_code")
         message = result.get("message")
-        if status_code == 412 and destructive_tools_disabled():
+        unclear = bool(result.get("unclear"))
+        if unclear:
+            message = (
+                f"Unclear: {message}. The copy may have been made all the same: "
+                "look at the destination before trying again."
+            )
+        elif status_code == 412 and switched:
             # Sent with Overwrite: F, the destination exists (it may have
             # appeared after the agent looked).
             message = (
@@ -2006,7 +2019,7 @@ def configure_webdav_tools(mcp: MCPServer):
                 "Nothing was copied."
             )
         return CopyResourceResponse(
-            success=status_code not in _WEBDAV_CONFLICT_STATUSES,
+            success=status_code not in _WEBDAV_CONFLICT_STATUSES and not unclear,
             status_code=status_code,
             message=message,
             source_path=source_path,
