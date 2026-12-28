@@ -1,10 +1,8 @@
 """WebDAV client for Nextcloud file operations."""
 
 import logging
-import math
 import mimetypes
 import re
-import time
 import unicodedata
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as expat
@@ -17,7 +15,15 @@ from xml.sax.saxutils import escape as xml_escape
 
 import anyio
 from anyio.lowlevel import RunVar
-from httpx2 import HTTPError, HTTPStatusError, RemoteProtocolError, Response
+from httpx2 import (
+    ConnectError,
+    ConnectTimeout,
+    HTTPError,
+    HTTPStatusError,
+    PoolTimeout,
+    RemoteProtocolError,
+    Response,
+)
 
 from . import instrumentation
 from .base import BaseNextcloudClient, ResponseTooLarge, _expected_content_length
@@ -511,6 +517,10 @@ _NC_USER_ID = re.compile(r"[A-Za-z0-9_.@'-](?:[A-Za-z0-9 _.@'-]*[A-Za-z0-9_.@'-]
 _NC_USER_ID_BYTES = 64  # lib/public/IUser.php MAX_USERID_LENGTH
 _NC_TRASH_ID = re.compile(r".+\.d[0-9]+", re.DOTALL)
 _NC_TRASH_TIME = re.compile(r"[1-9][0-9]*")
+# Sabre percent-encodes every href it writes: a raw control character or a
+# "%" not followed by two hex digits is not one of its hrefs. urlsplit drops
+# tabs and newlines without a word, so this is checked before it.
+_HREF_NOT_SABRE = re.compile(r"[\x00-\x1f\x7f]|%(?![0-9A-Fa-f]{2})")
 _NC_SIZE = re.compile(r"0|[1-9][0-9]*")
 
 # The XML of a PROPFIND answer as Nextcloud 34 writes it (Sabre's XML writer):
@@ -621,7 +631,11 @@ def _server_second(response: Response) -> int:
     value = response.headers.get("date")
     if not isinstance(value, str) or not _HTTP_DATE.fullmatch(value):
         raise DavDescriptionError("the answer carries no clear server time")
-    return int(parsedate_to_datetime(value).timestamp())
+    try:
+        return int(parsedate_to_datetime(value).timestamp())
+    except (ValueError, OverflowError) as e:
+        # Of the right form but no real time ("Mon, 31 Feb 2026 ...").
+        raise DavDescriptionError("the answer carries no clear server time") from e
 
 
 def _nc_trash_filename(name: str, timestamp: int) -> str:
@@ -720,6 +734,10 @@ def _strict_dav_answer(
     href = _dav_text(hrefs[0]) if len(hrefs) == 1 else None
     if not href:
         raise DavDescriptionError("an answer does not name exactly one path")
+    if _HREF_NOT_SABRE.search(href):
+        raise DavDescriptionError(
+            "an answer names a path with a control character or a broken escape"
+        )
     where = urlsplit(href)
     if where.scheme or where.netloc:
         raise DavDescriptionError(
@@ -745,6 +763,9 @@ def _strict_dav_answer(
                 "a block of properties does not have exactly one status and one "
                 "list of properties"
             )
+        if not len(props[0]):
+            # Nextcloud leaves a status out when it has no property in it.
+            raise DavDescriptionError("a block of properties is empty")
         code = _DAV_STATUSES.get(_dav_text(statuses[0]) or "")
         if code is None:
             raise DavDescriptionError(
@@ -814,6 +835,8 @@ class _TrashRow(NamedTuple):
     filename: str
     location: str | None
     deleted_at: int
+    folder: bool
+    size: str | None
 
 
 class _TrashListing(NamedTuple):
@@ -829,11 +852,44 @@ class _TrashListing(NamedTuple):
 # again at most _TRASH_ATTEMPTS times.
 # What a person can do about a trash bin the connector cannot read. Names no
 # file: the entry at fault may be someone else's page in a shared collective.
-_TRASH_UNREADABLE_HELP = (
-    "If this repeats, look in Deleted files in the Nextcloud Files app: two "
-    "entries with the same name and the same deletion time cause it, and "
-    "restoring one of them or deleting it from the trash bin clears it"
+# Never advises deleting an entry for good.
+_TRASH_DUPLICATE_HELP = (
+    "Two entries in the trash bin have the same name and deletion time. A "
+    "person can restore one of them in Deleted files in the Nextcloud Files "
+    "app, which clears this"
 )
+_TRASH_LOOK_HELP = (
+    "If this repeats, a person should look at Deleted files in the Nextcloud Files app"
+)
+
+
+class _DuplicateTrashIdError(DavDescriptionError):
+    """The trash listing names one id twice (see :meth:`_trash_snapshot`)."""
+
+
+def _trash_help(error: BaseException) -> str:
+    """What a person can do about a trash bin that could not be read."""
+    if isinstance(error, _DuplicateTrashIdError):
+        return _TRASH_DUPLICATE_HELP
+    return _TRASH_LOOK_HELP
+
+
+class _Pending(NamedTuple):
+    """A delete or replace that got no answer: it may still be carried out.
+
+    ``path`` is what it would remove, as it was before; ``conditional`` says
+    whether it was sent with that file's ETag as condition, so that a late
+    arrival fails once the file there is another one or another version.
+    """
+
+    path: str
+    fileid: str
+    etag: str
+    conditional: bool
+
+
+# Requests that certainly never reached the server.
+_NOT_SENT = (ConnectError, ConnectTimeout, PoolTimeout)
 _TRASH_LOCK_WAIT = 30.0
 _TRASH_MAX_WAIT = 2
 _TRASH_ATTEMPTS = 3
@@ -842,11 +898,23 @@ _sleep = anyio.sleep
 
 
 class _TrashState:
-    """The lock and the newest server second this process's trash deletes used."""
+    """What this process knows about its own deletes into a trash bin.
+
+    ``lock``: one delete or replace at a time. ``floor``: a server second no
+    earlier than any trash entry this process's operations can have made, read
+    after they ended. ``time_unclear``: the last one ended but no clear time
+    was read after it, so the next takes the second of its first read.
+    ``pending``: per Nextcloud user, one that got no answer and may still be
+    carried out, so nothing else of that user's goes out until it is clear
+    (see :meth:`WebDAVClient._settle_pending`). All of it lives in memory: a
+    restart of the process forgets it.
+    """
 
     def __init__(self) -> None:
         self.lock = anyio.Lock()
         self.floor = 0
+        self.time_unclear = False
+        self.pending: dict[str, _Pending] = {}
 
 
 # One per event loop: an anyio lock belongs to the loop that runs it.
@@ -879,21 +947,6 @@ async def _take_trash_turn() -> _TrashState:
             "so nothing was deleted. Try again in a moment"
         ) from e
     return state
-
-
-def _used_second(answered: list[Response], look_second: int, look_clock: float) -> int:
-    """The newest server second a sent request can have used.
-
-    The second of its answer (Nextcloud takes the time before it answers), or
-    with no clear answer the second of the last look plus the time since,
-    rounded up.
-    """
-    for answer in answered:
-        try:
-            return _server_second(answer)
-        except DavDescriptionError:
-            break
-    return look_second + math.ceil(time.monotonic() - look_clock)
 
 
 class WebDAVClient(BaseNextcloudClient):
@@ -1844,64 +1897,161 @@ class WebDAVClient(BaseNextcloudClient):
                 _destination_precondition_header(destination_uri, if_destination_match)
             )
         if not overwrite:
-            return await self._send_transfer(
-                method, source_path, destination_path, source_webdav_path, headers,
-                if_destination_match, [],
-            )  # fmt: skip
+            try:
+                response = await self._make_request(
+                    method, source_webdav_path, headers=headers
+                )
+            except HTTPStatusError as e:
+                response = e.response
+            except Exception as e:
+                logger.error(
+                    "Unexpected error on %s from '%s' to '%s': %s",
+                    method,
+                    source_path,
+                    destination_path,
+                    e,
+                )
+                raise
+            return self._transfer_outcome(
+                method, source_path, destination_path, if_destination_match, response
+            )
 
         # Replacing the destination deletes it, into a trash bin where there is
-        # one, under a name of its own and the server's second (see
-        # move_to_trash). So it takes its turn with this client's trash deletes
-        # and goes out in a later server second than the last of them.
+        # one, under its name and the server's second, like a trash delete
+        # (see move_to_trash). So it runs the same steps: its turn, the same
+        # look at the bin, a destination that stays what it was first seen
+        # as, a later server second than this process's last operation and
+        # every same-name entry, one send, a fresh read after it, and a
+        # missing answer kept as pending.
+        destination = _clean_dav_path(destination_path)
+        name = unicodedata.normalize("NFC", destination.rsplit("/", 1)[-1])
         state = await _take_trash_turn()
         try:
-            look_second, look_clock = await self._later_server_second(
-                destination_webdav_path, state.floor
-            )
-            answered: list[Response] = []
-            try:
-                return await self._send_transfer(
-                    method, source_path, destination_path, source_webdav_path,
-                    headers, if_destination_match, answered,
-                )  # fmt: skip
-            finally:
-                state.floor = max(
-                    state.floor, _used_second(answered, look_second, look_clock)
+            await self._settle_pending(state)
+            dest = await self._replace_preflight(destination, name, state)
+            pending = (
+                None
+                if dest is None
+                else _Pending(
+                    destination,
+                    dest["fileid"],
+                    dest["etag"],
+                    conditional=if_destination_match is not None,
                 )
+            )
+            answer: Response | None = None
+            fresh: int | None = None
+            try:
+                try:
+                    answer = await self._send_marked(
+                        state,
+                        pending,
+                        lambda: self._make_request(
+                            method, source_webdav_path, headers=headers
+                        ),
+                    )
+                except FileTrashUnavailableError:
+                    raise
+                except Exception as e:  # noqa: BLE001 -- it may still be carried out
+                    logger.warning(
+                        "No answer to %s with overwrite (%s)", method, type(e).__name__
+                    )
+                    return {
+                        "status_code": None,
+                        "unclear": True,
+                        "message": (
+                            f"Nextcloud did not answer the {method.lower()} "
+                            f"({type(e).__name__}). It may still be carried out, so "
+                            "until that is clear this connector deletes and replaces "
+                            "nothing. Look at the destination before trying again."
+                        ),
+                    }
+                # A read that starts after the answer came: its second is no
+                # earlier than the one Nextcloud took for the replaced file.
+                fresh = await self._server_second_now(destination)
+                if answer.status_code >= 500:
+                    return {
+                        "status_code": answer.status_code,
+                        "unclear": True,
+                        "message": (
+                            f"Nextcloud answered {answer.status_code} to the "
+                            f"{method.lower()}. It may still be carried out, so "
+                            "until that is clear this connector deletes and "
+                            "replaces nothing. Look at the destination before "
+                            "trying again."
+                        ),
+                    }
+                return self._transfer_outcome(
+                    method,
+                    source_path,
+                    destination_path,
+                    if_destination_match,
+                    answer,
+                )
+            finally:
+                self._after_send(state, answer, fresh)
         finally:
             state.lock.release()
 
-    async def _later_server_second(
-        self, webdav_path: str, floor: int
-    ) -> tuple[int, float]:
-        """Wait until the server's second is past ``floor``; return it.
+    async def _replace_preflight(
+        self, destination: str, name: str, state: "_TrashState"
+    ) -> Dict[str, Any] | None:
+        """The checks before a copy or move replaces ``destination``.
 
-        Reads the second from the Date of a look at ``webdav_path`` (any
-        answer, a 404 included), waits for the next one at most
-        ``_TRASH_MAX_WAIT`` seconds and ``_TRASH_ATTEMPTS`` times, and refuses
-        with :class:`FileTrashUnavailableError` otherwise.
+        The trash bin must read clearly (one id twice included, as for a
+        delete); the destination must stay what the first look showed (or
+        stay absent); and the server's second must be past this process's
+        floor and every same-name entry, waiting at most ``_TRASH_MAX_WAIT``
+        seconds and ``_TRASH_ATTEMPTS`` times. Returns the destination's
+        description, None if there is nothing there. Without a trash bin no
+        entry can collide, and only the destination is looked at.
         """
-        for _attempt in range(_TRASH_ATTEMPTS):
+        bin_there = await self._trashbin_available()
+        first: tuple | None = None
+        for attempt in range(_TRASH_ATTEMPTS):
+            entries: Dict[str, _TrashRow] = {}
+            if bin_there:
+                try:
+                    before = await self._trash_snapshot()
+                except (DavDescriptionError, HTTPError) as e:
+                    raise FileTrashUnavailableError(
+                        "this account's trash bin could not be read clearly before "
+                        f"replacing the destination ({_reason(e)}). Nothing was "
+                        f"changed. {_trash_help(e)}"
+                    ) from e
+                entries = before.entries
+                if state.time_unclear:
+                    state.floor = max(state.floor, before.second)
+                    state.time_unclear = False
             try:
-                answer = await self._make_request(
-                    "PROPFIND",
-                    webdav_path,
-                    content=self._propfind_body((("etag", "{DAV:}getetag"),)),
-                    headers={"Depth": "0", "Content-Type": "application/xml"},
-                )
-            except HTTPStatusError as e:
-                answer = e.response
-            look_clock = time.monotonic()
-            try:
+                dest, answer = await self._mount_look(destination)
                 second = _server_second(answer)
-            except DavDescriptionError as e:
+            except (DavDescriptionError, HTTPError) as e:
                 raise FileTrashUnavailableError(
-                    f"{e}, so it is unclear whether replacing the destination "
-                    "could collide with an earlier delete in a trash bin. "
-                    "Nothing was changed"
+                    f"the destination could not be read clearly ({_reason(e)}), so "
+                    "it is unclear what replacing it would do. Nothing was changed"
                 ) from e
+            if state.time_unclear:  # no bin: the look is the first read
+                state.floor = max(state.floor, second)
+                state.time_unclear = False
+            seen = (dest is not None, dest and self._identity(dest))
+            if attempt == 0:
+                first = seen
+            elif seen != first:
+                raise FileTrashUnavailableError(
+                    "the destination changed while it was being checked. Nothing "
+                    "was changed. Look at it again"
+                )
+            floor = max(
+                [state.floor]
+                + [
+                    row.deleted_at
+                    for entry_id, row in entries.items()
+                    if _nc_trash_filename(name, row.deleted_at) == entry_id
+                ]
+            )
             if second > floor:
-                return second, look_clock
+                return dest
             wait = floor - second + 1
             if wait > _TRASH_MAX_WAIT:
                 break
@@ -1912,42 +2062,53 @@ class WebDAVClient(BaseNextcloudClient):
             "it. Nothing was changed. Try again in a moment"
         )
 
-    async def _send_transfer(
+    async def _server_second_now(self, path: str) -> int | None:
+        """The server's second from a fresh look at ``path``; None if unclear."""
+        try:
+            answer = await self._make_request(
+                "PROPFIND",
+                self._webdav_path(path),
+                content=self._propfind_body((("etag", "{DAV:}getetag"),)),
+                headers={"Depth": "0", "Content-Type": "application/xml"},
+            )
+        except HTTPStatusError as e:
+            answer = e.response
+        except HTTPError:
+            return None
+        try:
+            return _server_second(answer)
+        except DavDescriptionError:
+            return None
+
+    def _transfer_outcome(
         self,
         method: str,
         source_path: str,
         destination_path: str,
-        source_webdav_path: str,
-        headers: Dict[str, str],
         if_destination_match: Optional[str],
-        answered: list[Response],
+        response: Response,
     ) -> Dict[str, Any]:
-        """Send the MOVE or COPY; the answer, if any, goes into ``answered``."""
-        try:
-            response = await self._make_request(
-                method, source_webdav_path, headers=headers
-            )
-            answered.append(response)
-            response.raise_for_status()
+        """The result of a MOVE or COPY from its answer: conflicts or raise."""
+        if 200 <= response.status_code < 300:
             logger.debug(
                 "%s succeeded from '%s' to '%s'", method, source_path, destination_path
             )
             return {"status_code": response.status_code}
-
-        except HTTPStatusError as e:
-            answered.append(e.response)
-            conflict = self._transfer_conflict_result(
-                e.response.status_code, if_destination_match
+        conflict = self._transfer_conflict_result(
+            response.status_code, if_destination_match
+        )
+        if conflict is not None:
+            logger.debug(
+                "%s conflict (%s) from '%s' to '%s'",
+                method,
+                response.status_code,
+                source_path,
+                destination_path,
             )
-            if conflict is not None:
-                logger.debug(
-                    "%s conflict (%s) from '%s' to '%s'",
-                    method,
-                    e.response.status_code,
-                    source_path,
-                    destination_path,
-                )
-                return conflict
+            return conflict
+        try:
+            response.raise_for_status()
+        except HTTPStatusError as e:
             logger.error(
                 "HTTP error on %s from '%s' to '%s': %s",
                 method,
@@ -1955,16 +2116,8 @@ class WebDAVClient(BaseNextcloudClient):
                 destination_path,
                 e,
             )
-            raise e
-        except Exception as e:
-            logger.error(
-                "Unexpected error on %s from '%s' to '%s': %s",
-                method,
-                source_path,
-                destination_path,
-                e,
-            )
-            raise e
+            raise
+        return {"status_code": response.status_code}
 
     async def move_resource(
         self,
@@ -3655,6 +3808,9 @@ class WebDAVClient(BaseNextcloudClient):
             if href_elem is None or not href_elem.text:
                 continue
             href = href_elem.text
+            if _HREF_NOT_SABRE.search(href):
+                logger.warning("Trash listing: skipped an entry with a broken href")
+                continue
             try:
                 entry_id = unquote(href.rstrip("/").split("/")[-1], errors="strict")
             except UnicodeDecodeError:
@@ -4152,7 +4308,7 @@ class WebDAVClient(BaseNextcloudClient):
                     "trash bin"
                 )
             if entry_id in entries:
-                raise DavDescriptionError("the trash listing names an entry twice")
+                raise _DuplicateTrashIdError("the trash listing names an entry twice")
             entries[entry_id] = self._trash_row(entry_id, values)
         if selves != 1:
             raise DavDescriptionError(
@@ -4201,7 +4357,13 @@ class WebDAVClient(BaseNextcloudClient):
             raise DavDescriptionError(
                 "the trash listing has an entry that does not agree with itself"
             )
-        return _TrashRow(filename, location or None, int(deleted))
+        return _TrashRow(
+            filename,
+            location or None,
+            int(deleted),
+            folder=size is None,
+            size=None if size is None else _dav_text(size),
+        )
 
     async def _collective_root(self, path: str) -> str:
         """The folder of the collective that ``path`` (a cleaned path) is in.
@@ -4298,16 +4460,44 @@ class WebDAVClient(BaseNextcloudClient):
     async def _move_to_trash_one_at_a_time(
         self, path: str, target: str, allow_collective: bool, state: "_TrashState"
     ) -> Dict[str, Any]:
-        """:meth:`move_to_trash` while holding the trash lock."""
+        """:meth:`move_to_trash` while holding the trash lock.
+
+        The steps, and what a change of the world or a late, wrong or missing
+        answer does at each: an earlier send that got no answer blocks until
+        it is clear (:meth:`_settle_pending`). The first look fixes what is
+        deleted (identity and expected trash location) for the whole call:
+        every later look must show the same, or nothing is sent. A wait for a
+        later server second repeats every check. The DELETE is sent once. A
+        missing answer marks it pending. A read of the trash bin after it,
+        which starts after the DELETE ended, gives the second no later trash
+        entry of this process may reach (the DELETE's own Date is the start of
+        the request, before Nextcloud takes the entry's second).
+        """
         name = unicodedata.normalize("NFC", target.rsplit("/", 1)[-1])
+        await self._settle_pending(state)
+        first: tuple | None = None
         for _attempt in range(_TRASH_ATTEMPTS):
             ready = await self._trash_preflight(path, target, allow_collective)
-            if ready is None:
+            if ready is None and first is None:
                 return self._nothing_there()
-            found, expected_key, before, look_second, look_clock = ready
+            if ready is not None:
+                found, expected_key, before, look_second = ready
+                seen = (self._identity(found), expected_key)
+                if first is None:
+                    first = seen
+            if ready is None or seen != first:
+                # Another file, another folder, or this one edited during a
+                # wait: not what was checked first.
+                raise FileTrashUnavailableError(
+                    f"{path!r} changed while it was being checked. Look at it again"
+                )
+            if state.time_unclear:
+                # The last operation ended before this listing started.
+                state.floor = max(state.floor, before.second)
+                state.time_unclear = False
             # The newest second a DELETE now could collide with: this
-            # client's previous trash delete, and every entry that the same
-            # file name would get at its deletion time.
+            # process's last operation, and every entry that the same file
+            # name would get at its deletion time.
             floor = max(
                 [state.floor]
                 + [
@@ -4345,7 +4535,7 @@ class WebDAVClient(BaseNextcloudClient):
             "entry_ids": [],
         }
 
-        def unconfirmed(recovery: str, detail: str) -> Dict[str, Any]:
+        def unconfirmed(recovery: str, detail: str, **extra: Any) -> Dict[str, Any]:
             # No path, no file name, no raw exception: this lands in the
             # server's log.
             if recovery == "unclear_delete":
@@ -4361,47 +4551,53 @@ class WebDAVClient(BaseNextcloudClient):
                     where,
                     recovery,
                 )
-            return {**result, "recovery": recovery, "detail": detail}
+            return {**result, "recovery": recovery, "detail": detail, **extra}
 
         # From here on the DELETE may have happened: nothing below may read as
-        # "nothing was deleted". Sent once, with the file's ETag as condition.
-        # Never sends X-NC-Skip-Trashbin. Whatever happens, the next trash
-        # delete of this client waits for a later server second than any this
-        # DELETE can have used: the second of its answer (Nextcloud takes the
-        # time before it answers), or with no answer the second of the last
-        # look plus the time since, rounded up.
+        # "nothing was deleted". Sent once, with the file's ETag as condition
+        # (a folder cannot carry one: Sabre matches If-Match only on files).
+        # Never sends X-NC-Skip-Trashbin.
         headers = {} if found["folder"] else {"If-Match": found["etag"]}
+        pending = _Pending(
+            target, found["fileid"], found["etag"], conditional=bool(headers)
+        )
+        answer: Response | None = None
+        after_second: int | None = None
         confirmed_at = 0
-        answered: list[Response] = []
         try:
             try:
-                delete = await self._send_guarded("DELETE", target, headers)
-                answered.append(delete)
-            except HTTPStatusError as e:
-                answered.append(e.response)
-                if e.response.status_code == 412 and headers:
-                    # Only a condition that was sent can fail: a 412 to a folder
-                    # (sent without one) says nothing clear and counts as
-                    # unclear. Sabre checks If-Match before it deletes anything.
-                    raise FileTrashUnavailableError(
-                        f"{path!r} changed after it was checked (Nextcloud refused "
-                        "the conditional delete). Look at it again"
-                    ) from e
-                result["status_code"] = e.response.status_code
-                return unconfirmed(
-                    "unclear_delete",
-                    f"Nextcloud answered {e.response.status_code} to the delete",
+                answer = await self._send_marked(
+                    state,
+                    pending,
+                    lambda: self._send_guarded("DELETE", target, headers),
                 )
-            except Exception as e:  # noqa: BLE001 -- the DELETE may have been applied
+            except FileTrashUnavailableError:
+                raise
+            except Exception as e:  # noqa: BLE001 -- the DELETE may still be carried out
                 return unconfirmed(
                     "unclear_delete",
-                    f"Nextcloud did not answer the delete ({type(e).__name__})",
+                    f"Nextcloud did not answer the delete ({type(e).__name__}). It "
+                    "may still be carried out, so until that is clear this "
+                    "connector deletes and replaces nothing",
                 )
-            result["status_code"] = delete.status_code
-            if delete.status_code != 204:
+            result["status_code"] = answer.status_code
+            if answer.status_code == 412 and headers:
+                # Sabre checks If-Match before it deletes anything.
+                raise FileTrashUnavailableError(
+                    f"{path!r} changed after it was checked (Nextcloud refused "
+                    "the conditional delete). Look at it again"
+                )
+            if answer.status_code != 204:
+                # A 412 to a folder (sent without a condition) says nothing.
                 return unconfirmed(
                     "unclear_delete",
-                    f"Nextcloud answered {delete.status_code} to the delete",
+                    f"Nextcloud answered {answer.status_code} to the delete"
+                    + (
+                        ". It may still be carried out, so until that is clear "
+                        "this connector deletes and replaces nothing"
+                        if answer.status_code >= 500
+                        else ""
+                    ),
                 )
             try:
                 after = await self._trash_snapshot()
@@ -4410,14 +4606,24 @@ class WebDAVClient(BaseNextcloudClient):
                     "unreadable",
                     f"the trash bin could not be read afterwards ({_reason(e)})",
                 )
+            after_second = after.second
             if any(
-                after.entries.get(entry_id, row) != row
+                entry_id in after.entries and after.entries[entry_id] != row
                 for entry_id, row in before.entries.items()
             ):
                 return unconfirmed(
                     "unreadable",
                     "an entry that was already in the trash bin changed during the "
                     "delete",
+                )
+            if any(entry_id not in after.entries for entry_id in before.entries):
+                # Nextcloud's expiry (cron) or a person restoring or deleting
+                # an entry: nothing says this file is lost, nothing confirms it.
+                return unconfirmed(
+                    "unreadable",
+                    "the trash bin changed meanwhile: an entry that was already in "
+                    "it is gone (expired, restored or deleted by someone)",
+                    bin_changed=True,
                 )
             matches = [
                 entry_id
@@ -4427,10 +4633,12 @@ class WebDAVClient(BaseNextcloudClient):
                 and _trash_location_key(row.location) == expected_key
             ]
             # A new entry for this path, as it agrees with itself, has this
-            # name; its deletion time must fall between the last look and
-            # the listing (one more second for Nextcloud's nudge on a lock).
+            # name; it must be of the same kind (a folder has no size), and
+            # its deletion time must fall between the last look and the
+            # listing (one more second for Nextcloud's nudge on a lock).
             if any(
-                not look_second
+                after.entries[entry_id].folder != found["folder"]
+                or not look_second
                 <= after.entries[entry_id].deleted_at
                 <= after.second + 1
                 for entry_id in matches
@@ -4438,7 +4646,7 @@ class WebDAVClient(BaseNextcloudClient):
                 return unconfirmed(
                     "unreadable",
                     "a new entry for this path in the trash bin does not agree with "
-                    "the delete (its deletion time)",
+                    "the delete (its kind or deletion time)",
                 )
             if len(matches) == 1:
                 confirmed_at = after.entries[matches[0]].deleted_at
@@ -4459,21 +4667,110 @@ class WebDAVClient(BaseNextcloudClient):
                 "no new entry in the trash bin has this path as its original location",
             )
         finally:
-            state.floor = max(
-                state.floor,
-                _used_second(answered, look_second, look_clock),
-                confirmed_at,
-            )
+            self._after_send(state, answer, after_second, confirmed_at)
+
+    async def _send_marked(
+        self,
+        state: "_TrashState",
+        pending: "_Pending | None",
+        send: Any,
+    ) -> Response:
+        """Send once and return the answer, any HTTP status included.
+
+        With no answer the request may still be carried out by Nextcloud, at
+        any time: ``pending`` (if any) is kept in ``state`` until it is clear,
+        and the error, or a cancellation, goes on. A 5xx counts the same: a
+        gateway in front of Nextcloud (502, 503, 504) answers while Nextcloud
+        may still be working on it. A request that certainly never reached
+        the server is a refusal.
+        """
+        try:
+            answer = await send()
+        except HTTPStatusError as e:
+            answer = e.response
+        except _NOT_SENT as e:
+            raise FileTrashUnavailableError(
+                f"Nextcloud could not be reached ({type(e).__name__}), so nothing "
+                "was sent and nothing changed"
+            ) from e
+        except BaseException:
+            if pending is not None:
+                state.pending[self.username] = pending
+            raise
+        if answer.status_code >= 500 and pending is not None:
+            state.pending[self.username] = pending
+        return answer
+
+    @staticmethod
+    def _after_send(
+        state: "_TrashState",
+        answer: Response | None,
+        fresh_second: int | None,
+        proven_second: int = 0,
+    ) -> None:
+        """Move the floor past an operation that may have made a trash entry.
+
+        ``fresh_second``: the Date of a read that started after the answer
+        came, so no later than Nextcloud's second for the entry, unless it
+        nudged it on a lock (then the entry is in the bin with its time, and
+        the next look at the bin sees it). Without one the next operation
+        takes the second of its first read. ``proven_second``: an entry's own
+        time, read from the bin.
+        """
+        state.floor = max(state.floor, proven_second)
+        if answer is None:
+            return
+        if fresh_second is None:
+            state.time_unclear = True
+        else:
+            state.floor = max(state.floor, fresh_second)
+
+    async def _settle_pending(self, state: "_TrashState") -> None:
+        """Refuse while an earlier send of this process may still be carried out.
+
+        It is clear once a look shows the path gone, or, if it was sent with
+        the file's ETag as condition, another file or another version there:
+        a late arrival then fails (404 or 412). A folder (sent without a
+        condition) is clear only once it is gone, since a late arrival
+        deletes whatever folder is there. Raises
+        :class:`FileTrashUnavailableError` otherwise.
+        """
+        pending = state.pending.get(self.username)
+        if pending is None:
+            return
+        try:
+            found, _ = await self._mount_look(pending.path)
+        except (DavDescriptionError, HTTPError) as e:
+            unclear = f" (the look at it failed: {_reason(e)})"
+        else:
+            unclear = ""
+            if found is None or (
+                pending.conditional
+                and (found["fileid"], found["etag"]) != (pending.fileid, pending.etag)
+            ):
+                del state.pending[self.username]
+                # It has ended: the next read of the bin sets the floor.
+                state.time_unclear = True
+                return
+        raise FileTrashUnavailableError(
+            f"an earlier delete or replace by this connector got no answer and "
+            f"Nextcloud may still carry it out{unclear}, so nothing is deleted or "
+            f"replaced until that is clear. It clears by itself once "
+            f"{pending.path!r} is gone"
+            + (" or another version" if pending.conditional else "")
+            + ". A person can look at it and at Deleted files in the Nextcloud "
+            "Files app. A restart of the connector also clears this, so restart "
+            "only once that has been looked at"
+        )
 
     async def _trash_preflight(
         self, path: str, target: str, allow_collective: bool
-    ) -> "tuple[Dict[str, Any], str, _TrashListing, int, float] | None":
+    ) -> "tuple[Dict[str, Any], str, _TrashListing, int] | None":
         """Every check before a trash DELETE; None if a look finds nothing.
 
         Returns the first look, the expected trash location key, the trash
-        listing before the delete, and the server's second of the second look
-        with this machine's monotonic clock when it was read. Raises
-        :class:`FileTrashUnavailableError` for every refusal.
+        listing before the delete, and the server's second of the second look.
+        Raises :class:`FileTrashUnavailableError` for every refusal.
         """
         try:
             found = await self._mount_props(target)
@@ -4542,7 +4839,7 @@ class WebDAVClient(BaseNextcloudClient):
             raise FileTrashUnavailableError(
                 f"this account's trash bin could not be read clearly before the "
                 f"delete ({_reason(e)}), so a new entry could not be recognised "
-                f"afterwards. {_TRASH_UNREADABLE_HELP}"
+                f"afterwards. {_trash_help(e)}"
             ) from e
 
         # Look again right before the DELETE. Only a look may say "nothing
@@ -4550,7 +4847,6 @@ class WebDAVClient(BaseNextcloudClient):
         # server's second the DELETE cannot come before.
         try:
             again, answer = await self._mount_look(target)
-            look_clock = time.monotonic()
             look_second = _server_second(answer)
         except (DavDescriptionError, HTTPError) as e:
             raise FileTrashUnavailableError(
@@ -4563,7 +4859,7 @@ class WebDAVClient(BaseNextcloudClient):
             raise FileTrashUnavailableError(
                 f"{path!r} changed while it was being checked. Look at it again"
             )
-        return found, _trash_location_key(expected), before, look_second, look_clock
+        return found, _trash_location_key(expected), before, look_second
 
     @staticmethod
     def _nothing_there() -> Dict[str, Any]:

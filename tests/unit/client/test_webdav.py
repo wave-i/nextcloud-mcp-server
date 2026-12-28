@@ -1102,21 +1102,19 @@ async def test_move_copy_destination_carries_base_url_subpath(method):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
-async def test_destination_precondition_uri_carries_base_url_subpath(method):
+async def test_destination_precondition_uri_carries_base_url_subpath(mocker, method):
     requests: list[httpx2.Request] = []
     async with _recording_client("https://nc.example.com/cloud", requests) as http:
         client = WebDAVClient(http, "testuser")
         client._principal_discovered = True
+        # The overwrite's turn with trash deletes is tested elsewhere.
+        mocker.patch.object(client, "_replace_preflight", AsyncMock(return_value=None))
+        mocker.patch.object(client, "_server_second_now", AsyncMock(return_value=3))
         await getattr(client, method)(
             "a/old.txt", "b/new #1.txt", overwrite=True, if_destination_match="e1"
         )
 
-    # An overwrite first reads the server's second at the destination.
-    probe, request = requests
-    assert probe.method == "PROPFIND"
-    assert (
-        probe.url.raw_path == b"/cloud/remote.php/dav/files/testuser/b/new%20%231.txt"
-    )
+    (request,) = requests
     destination = request.headers["Destination"]
     assert destination == "/cloud/remote.php/dav/files/testuser/b/new%20%231.txt"
     assert request.headers["If"] == f'<{destination}> (["e1"])'
@@ -1560,6 +1558,11 @@ def _move_client(mocker):
     mock_response.headers = {"date": "Thu, 01 Jan 1970 00:00:02 GMT"}
     mock_response.raise_for_status = mocker.Mock()
     mock_http_client.request = AsyncMock(return_value=mock_response)
+    # What an overwrite does around the MOVE/COPY (its turn with trash
+    # deletes: the bin, the destination, a fresh read) is tested in
+    # tests/unit/server/test_nc34_round75.py; here the MOVE/COPY is the call.
+    mocker.patch.object(client, "_replace_preflight", AsyncMock(return_value=None))
+    mocker.patch.object(client, "_server_second_now", AsyncMock(return_value=3))
     return client, mock_http_client
 
 

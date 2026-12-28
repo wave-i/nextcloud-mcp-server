@@ -440,9 +440,11 @@ async def test_a_lost_answer_holds_the_next_delete_back_by_the_time_it_took(mock
     two = await client.move_to_trash("B/y.txt")
 
     assert one["recovery"] == "unclear_delete"
+    assert "may still be carried out" in one["detail"]
+    # It had landed: A/x.txt is gone, so the next delete goes ahead, in a
+    # later second than the first read after it.
     assert two["recovery"] == "confirmed"
-    # The look's second plus the time since, rounded up: at least one more.
-    assert CLOCK.waits and CLOCK.waits[0] >= 2
+    assert CLOCK.waits == [1]
 
 
 async def test_a_trash_delete_waits_after_an_own_copy_over_another_name(mocker):
@@ -518,7 +520,9 @@ async def test_a_held_lock_refuses_after_the_bounded_wait(mocker):
     assert nc.log == []
 
 
-async def test_a_cancelled_call_lets_go_of_the_lock(mocker):
+async def test_a_cancelled_call_lets_go_of_the_lock_and_its_delete_stays_pending(
+    mocker,
+):
     nc = Nextcloud(TWO)
     nc.hold_delete = anyio.Event()
     client = _client(mocker, nc)
@@ -527,10 +531,18 @@ async def test_a_cancelled_call_lets_go_of_the_lock(mocker):
         await client.move_to_trash("A/notes.txt")
     nc.hold_delete = None
 
+    assert not _trash_state().lock.locked()
+    # The DELETE went out: Nextcloud may still carry it out.
+    with pytest.raises(FileTrashUnavailableError, match="got no answer"):
+        await client.move_to_trash("B/notes.txt")
+    assert nc.deletes == ["delete A/notes.txt"]
+
+    nc._to_trash("A/notes.txt")  # it arrives late
     result = await client.move_to_trash("B/notes.txt")
 
     assert result["recovery"] == "confirmed"
-    assert not _trash_state().lock.locked()
+    assert nc.lost == []
+    assert _payloads(nc) == {"from A", "from B"}
 
 
 @pytest.mark.parametrize(
@@ -567,7 +579,8 @@ async def test_without_a_clear_server_time_nothing_is_deleted(mocker, date):
 
 async def test_the_machine_clock_is_not_used(mocker):
     # Whatever this machine's clock says, the server's Date decides.
-    mocker.patch.object(webdav_module.time, "time", return_value=10**10)
+    mocker.patch("time.time", return_value=10**10)
+    mocker.patch("time.monotonic", return_value=10**10)
     nc = Nextcloud(
         {"": ROOT, "notes.txt": _file("9", "root")},
         {"notes.txt.d2": ("notes.txt", "box/notes.txt", 2, "box")},
@@ -649,9 +662,11 @@ async def test_an_overwrite_without_a_clear_server_time_changes_nothing(mocker):
 
     async def undated(request: httpx2.Request) -> httpx2.Response:
         sent.append(request.method)
-        if request.method == "PROPFIND":
-            return httpx2.Response(207, content=trash_xml(), headers={})
-        return await nc(request)
+        response = await nc(request)
+        headers = {k: v for k, v in response.headers.items() if k != "date"}
+        return httpx2.Response(
+            response.status_code, content=response.content, headers=headers
+        )
 
     http = httpx2.AsyncClient(
         base_url="http://nc", transport=httpx2.MockTransport(undated)
@@ -664,7 +679,7 @@ async def test_an_overwrite_without_a_clear_server_time_changes_nothing(mocker):
             "new.txt", "B/notes.txt", True, if_destination_match='"33aa"'
         )
 
-    assert sent == ["PROPFIND"]
+    assert "COPY" not in sent
     assert nc.files["B/notes.txt"]["payload"] == "from B"
 
 

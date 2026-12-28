@@ -2088,6 +2088,23 @@ condition, it says nothing clear and is `unclear_delete`. The tool is not
 marked idempotent: a second call checks and deletes whatever is at the path by
 then, so after an unclear answer look at the path and the trash bin first.
 
+**A send without an answer holds everything back.** A DELETE (or an
+overwriting copy or move) that went out and got no answer (a timeout, a broken
+connection, a cancelled call), or got a 5xx (a gateway in front of Nextcloud
+answers 502 or 504 while Nextcloud may still be working on it), may still be
+carried out by Nextcloud later. The
+connector notes it, and refuses every further trash delete and overwrite of
+that Nextcloud user until a look shows it can no longer land: the path is
+gone, or, for a file (sent with its version as condition), another file or
+another version is there. A folder is sent without a condition, so for a
+folder only "gone" clears it. The refusal says what a person can do: look at
+the path and at Deleted files in the Nextcloud Files app. A request that never
+reached Nextcloud (no connection) is a refusal with nothing changed and is not
+noted. The note lives in the connector's memory: a restart forgets it, and
+with it the time of the last delete below, so restart only after looking.
+Run one connector process per Nextcloud user (or per set of users that never
+share files): two processes do not see each other's deletes.
+
 **One at a time, one server second apart.** Nextcloud 34 names a trash entry
 `<name>.d<time>` from the file name and the server's second
 (`Trashbin::getTrashFilename`), and a second delete of the same name in the
@@ -2098,7 +2115,13 @@ at a time, from the first look to the confirmation (a call waits at most 30
 seconds for the one before it, then refuses with nothing deleted; a cancelled
 or timed-out call lets go at once). A DELETE is only sent in a later server
 second than the connector's previous trash delete and than any entry in the
-account's trash bin that the same name would collide with. Otherwise it waits
+account's trash bin that the same name would collide with. The previous
+delete's second is taken from the trash listing read after it, not from the
+DELETE's own `Date`: Apache dates an answer when the request starts, and
+Nextcloud takes the entry's second later (or one more while another delete of
+the name holds its lock). If no clear time could be read after it, the next
+call takes the second of its first trash listing. A `Date` that is not a real
+time (`Mon, 31 Feb`) counts as no clear time. Otherwise it waits
 for the next server second (at most 2 seconds) and checks everything again,
 at most three times, then refuses. The server's second comes from the `Date`
 header of Nextcloud's answers, never from the connector's clock. What remains:
@@ -2113,9 +2136,16 @@ deletes the old one into the trash bin under the same kind of name (measured on
 34.0.4, also with `if_destination_match`, which the switch allows). So such a
 copy or move takes its turn with the trash deletes and goes out in a later
 server second than the connector's last one (and the next trash delete waits
-for a later second than the copy). It reads the server's second from a look at
-the destination first, and refuses with nothing changed if no clear `Date`
-comes back.
+for a later second than the copy). It runs the same checks as a trash delete
+first: the account's trash bin must read clearly (two entries with one id
+included), an entry of the destination's name in the current second makes it
+wait, and the destination must stay what the first look showed (or stay
+absent) through every wait, or nothing is sent. A clear `Date` must come back;
+afterwards a fresh look at the destination gives the second the next delete
+must pass. Without the switch, `overwrite=true` without
+`if_destination_match` replaces whatever is at the destination, a folder
+included, with no condition: pass the version read last to make it
+conditional.
 
 This does not promise that nothing is ever deleted for good. Nextcloud can still
 delete permanently in cases no client can see beforehand: an admin-set
@@ -2125,9 +2155,14 @@ afterwards. There are three kinds of answer. `recovery: confirmed` (`success:
 true`): deleted, and exactly one new entry has the deleted path as its
 original location, as Nextcloud records it (the path in the account's files,
 also inside a received share under the name and folder it is mounted at,
-compared without edge slashes and in Unicode NFC), the same file name, and a
-deletion time between the last look and the listing; no entry that was there
-before changed. Then `entry_ids` holds that one entry. `recovery: absent`
+compared without edge slashes and in Unicode NFC), the same file name, the
+same kind (a folder entry has no size), and a deletion time between the last
+look and the listing (one second more for Nextcloud's nudge on a lock); every
+entry that was there before is still there, unchanged in name, location, time,
+kind and size. If one is gone, Nextcloud's expiry (run by cron at any time) or
+a person restoring or deleting it may have removed it: that is `unreadable`
+with a message that the bin changed meanwhile, and it does not say the file is
+lost. Then `entry_ids` holds that one entry. `recovery: absent`
 (`success: true`): a successful no-op, not a deletion: nothing was at the path
 when it was looked at, so no DELETE was sent and nothing was deleted.
 Everything else has `success: false`, no `entry_ids`, and tells the agent to
@@ -2140,7 +2175,9 @@ The listing is read as strictly as a look: every block 200 or 404, the bin
 itself once with the four properties asked for in one empty 404 block, each
 entry once with its name, original location and deletion time in the 200
 block (plain; name and time not empty) and its size there or alone in an
-empty 404 block (a folder). Each entry must agree with itself: its id is the
+empty 404 block (a folder). An href must be what Sabre writes: no control character and no `%` that does
+not start an escape of two hex digits. A block of properties must not be
+empty. Each entry must agree with itself: its id is the
 name Nextcloud gives it (`<name>.d<time>`, shortened in the middle past 250
 bytes as Nextcloud does), and its original location ends in its name. A
 listing that does not refuses before the delete, and after it means
@@ -2164,8 +2201,10 @@ under the same `<name>.d<time>` when two pages of one name, in two collectives
 (or a page and an own file), were deleted in the same second, and its own
 restore by that id takes whichever trash answers first, so neither entry can be
 told apart or restored safely by id. The way out is in Deleted files in the
-Nextcloud Files app: restore one of the two, or delete it from the trash bin.
-The refusal says so without naming the file.
+Nextcloud Files app: a person restores one of the two. The refusal says so
+without naming the file; any other unclear listing only asks a person to look
+at Deleted files. `nc_webdav_restore_from_trash` refuses such an id with
+nothing sent.
 
 For a file in someone
 else's share, a new entry in the account's own trash bin is the only sign it

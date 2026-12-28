@@ -1762,6 +1762,13 @@ def configure_webdav_tools(mcp: MCPServer):
                 f"{result.get('detail')}, so it is unclear what was deleted from "
                 f"{gone_from} and whether it can be restored. Tell the user."
             )
+        elif recovery == "unreadable" and result.get("bin_changed"):
+            message = (
+                f"It was deleted from {gone_from}. Its entry in your trash bin "
+                "was not confirmed, because the trash bin changed meanwhile "
+                f"({result.get('detail')}). Ask the user to look in Deleted files "
+                "in Nextcloud before relying on a restore. Tell the user."
+            )
         elif recovery == "unreadable":
             message = (
                 f"It was deleted from {gone_from}, but your trash bin could not "
@@ -1898,12 +1905,17 @@ def configure_webdav_tools(mcp: MCPServer):
             # everything else as unclear).
             unclear = bool(result.get("unclear")) or result.get("status_code") != 201
         else:
-            result = await client.webdav.move_resource(
-                source_path,
-                destination_path,
-                overwrite,
-                if_destination_match=if_destination_match,
-            )
+            try:
+                result = await client.webdav.move_resource(
+                    source_path,
+                    destination_path,
+                    overwrite,
+                    if_destination_match=if_destination_match,
+                )
+            except FileTrashUnavailableError as e:
+                # An overwrite that could collide in the trash bin, or one
+                # that waits for an earlier send without an answer.
+                raise ToolError(f"Refused: {e}") from e
             unclear = bool(result.get("unclear"))
         status_code = result.get("status_code")
         return MoveResourceResponse(
@@ -1979,15 +1991,19 @@ def configure_webdav_tools(mcp: MCPServer):
         # An overwrite replaces the destination, deleting what is inside it.
         policy.check_contents(destination_path)
 
-        result = await client.webdav.copy_resource(
-            source_path,
-            destination_path,
-            overwrite,
-            if_destination_match=if_destination_match,
-        )
+        try:
+            result = await client.webdav.copy_resource(
+                source_path,
+                destination_path,
+                overwrite,
+                if_destination_match=if_destination_match,
+            )
+        except FileTrashUnavailableError as e:
+            raise ToolError(f"Refused: {e}") from e
         status_code = result.get("status_code")
         return CopyResourceResponse(
-            success=status_code not in _WEBDAV_CONFLICT_STATUSES,
+            success=status_code not in _WEBDAV_CONFLICT_STATUSES
+            and not result.get("unclear"),
             status_code=status_code,
             message=result.get("message"),
             source_path=source_path,
@@ -2416,10 +2432,22 @@ def configure_webdav_tools(mcp: MCPServer):
         # error, and nothing is restored into an excluded folder (see the
         # directly-tagged caveat in nc_webdav_list_trash).
         entries = await client.webdav.list_trash()
-        match = next((e for e in entries if e.get("id") == entry_id), None)
+        matching = [e for e in entries if e.get("id") == entry_id]
         no_entry = ToolError(f"No trash entry with id {entry_id!r}")
-        if match is None:
+        if not matching:
             raise no_entry
+        if len(matching) > 1:
+            # Nextcloud lists two entries under one id when two items of one
+            # name were deleted in the same second (two collectives, or a
+            # collective and the own files), and its restore by that id takes
+            # whichever trash answers first. Nothing is sent.
+            raise ToolError(
+                f"Refused: more than one trash entry has the id {entry_id!r}, so "
+                "it is unclear which one a restore would bring back. Nothing was "
+                "restored. Ask the user to restore the right one in Deleted files "
+                "in the Nextcloud Files app."
+            )
+        match = matching[0]
 
         policy = await _access_policy(client)
         original = match.get("original_location") or ""

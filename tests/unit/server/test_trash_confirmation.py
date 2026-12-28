@@ -86,8 +86,16 @@ def _mount_xml(url: str, node: dict[str, str]) -> bytes:
 
 
 def _row(entry_id: str, location: str | None) -> str:
-    """One trash entry's response; without a location, it sits in a 404 block."""
-    return trash_entry_xml(entry_id, None if location is None else escape(location))
+    """One trash entry's response; without a location, it sits in a 404 block.
+
+    An entry of a folder of TREE (its id starts with "folder ") is listed as
+    Nextcloud lists a folder: its size alone in an empty 404 block.
+    """
+    return trash_entry_xml(
+        entry_id,
+        None if location is None else escape(location),
+        folder=entry_id.startswith("folder "),
+    )
 
 
 def listing(

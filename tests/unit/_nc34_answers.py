@@ -45,12 +45,20 @@ def date_header() -> dict[str, str]:
     return {"date": CLOCK.date()}
 
 
-def trash_listing(entries: dict[str, str]) -> _TrashListing:
-    """A strict reading of a trash bin from ``{entry id: original location}``."""
+def trash_listing(
+    entries: dict[str, str], folders: frozenset[str] = frozenset()
+) -> _TrashListing:
+    """A strict reading of a trash bin from ``{entry id: original location}``.
+
+    Entries are files of size 1, except the ids in ``folders``.
+    """
     rows: dict[str, Any] = {}
     for entry_id, location in entries.items():
         name, _, deleted = entry_id.rpartition(".d")
-        rows[entry_id] = _TrashRow(name, location, int(deleted))
+        folder = entry_id in folders
+        rows[entry_id] = _TrashRow(
+            name, location, int(deleted), folder=folder, size=None if folder else "1"
+        )
     return _TrashListing(rows, CLOCK.now)
 
 
