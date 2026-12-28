@@ -1940,15 +1940,20 @@ operations, such as moving to trash, restoring or removing a tag, are not marked
 destructive and stay available. Useful when an agent gets broad write access but
 deletes should remain a human action. Off by default.
 
-The switch also refuses the forced overwrites, which replace a file without
-checking which version they replace:
+The switch also refuses `nc_webdav_write_file` with `if_match="*"`, which
+replaces a file without checking which version it replaces. A write with the
+etag from an earlier read stays available.
 
-- `nc_webdav_write_file` with `if_match="*"`;
-- `nc_webdav_move_resource` and `nc_webdav_copy_resource` with `overwrite=True`
-  but no `if_destination_match`.
-
-The version-checked forms stay available: a write with the etag from an earlier
-read, and a move or copy with the destination's etag as `if_destination_match`.
+A move or copy never replaces anything while the switch is on:
+`nc_webdav_move_resource` and `nc_webdav_copy_resource` refuse `overwrite=True`
+and `if_destination_match` before anything is sent, for files and folders, with
+or without the destination's etag. Moving or copying to a free name stays
+allowed, and the request carries `Overwrite: F`, so a file that appears at the
+destination at the last moment makes Nextcloud answer 412 and is not replaced.
+The refusal for a copy says: if a file with that name is already there, choose
+another name, or ask the user whether the old one should go to the trash first.
+Editing an existing file with `nc_webdav_write_file` (with its etag) is not
+affected.
 
 It also hides and refuses the tools that act towards other people in the
 user's name, or make Nextcloud fetch an address the agent chooses:
@@ -2088,22 +2093,31 @@ condition, it says nothing clear and is `unclear_delete`. The tool is not
 marked idempotent: a second call checks and deletes whatever is at the path by
 then, so after an unclear answer look at the path and the trash bin first.
 
-**A send without an answer holds everything back.** A DELETE (or an
-overwriting copy or move) that went out and got no answer (a timeout, a broken
+**A send without an answer holds back what it could collide with.** A
+DELETE that went out and got no answer (a timeout, a broken
 connection, a cancelled call), or got a 5xx (a gateway in front of Nextcloud
 answers 502 or 504 while Nextcloud may still be working on it), may still be
 carried out by Nextcloud later. The
-connector notes it, and refuses every further trash delete and overwrite of
-that Nextcloud user until a look shows it can no longer land: the path is
-gone, or, for a file (sent with its version as condition), another file or
-another version is there. A folder is sent without a condition, so for a
-folder only "gone" clears it. The refusal says what a person can do: look at
+connector notes it, and refuses every further trash delete of that Nextcloud
+user whose trash name could be the same (the same file name, or one that
+Nextcloud shortens to the same name), until a look shows the lost one can no
+longer land: the path is gone, or, for a file (sent with its version as
+condition), another file or another version is there. Deletes of other names
+go ahead: they cannot displace each other in the trash bin. Once it is clear,
+the time of the lost delete counts as unclear, so the next delete waits past
+the second of a fresh trash listing (the file can be gone before its trash
+entry is written). A folder is sent without a condition, so for a folder only
+"gone" clears it, and "gone" does not prove the lost delete took it: someone
+may have moved it away, and a lost DELETE can still land later on a folder of
+that name that took its place. Nothing on the connector's side can stop that. The refusal says what a person can do: look at
 the path and at Deleted files in the Nextcloud Files app. A request that never
 reached Nextcloud (no connection) is a refusal with nothing changed and is not
 noted. The note lives in the connector's memory: a restart forgets it, and
-with it the time of the last delete below, so restart only after looking.
-Run one connector process per Nextcloud user (or per set of users that never
-share files): two processes do not see each other's deletes.
+with it the time of the last delete below, while a lost delete from before the
+restart can still land. So look at the trash bin before restarting. Run one
+connector process per Nextcloud user (or per set of users that never share
+files): two processes for one user do not share the one-at-a-time lock and do
+not see each other's deletes.
 
 **One at a time, one server second apart.** Nextcloud 34 names a trash entry
 `<name>.d<time>` from the file name and the server's second
@@ -2131,21 +2145,11 @@ the account cannot see. For deletes in someone else's share the connector
 cannot read the owner's bin, so it relies on the wait between its own deletes,
 which keeps its own calls apart in every bin.
 
-The same goes for a copy or move with `overwrite=true`: replacing a file
-deletes the old one into the trash bin under the same kind of name (measured on
-34.0.4, also with `if_destination_match`, which the switch allows). So such a
-copy or move takes its turn with the trash deletes and goes out in a later
-server second than the connector's last one (and the next trash delete waits
-for a later second than the copy). It runs the same checks as a trash delete
-first: the account's trash bin must read clearly (two entries with one id
-included), an entry of the destination's name in the current second makes it
-wait, and the destination must stay what the first look showed (or stay
-absent) through every wait, or nothing is sent. A clear `Date` must come back;
-afterwards a fresh look at the destination gives the second the next delete
-must pass. Without the switch, `overwrite=true` without
-`if_destination_match` replaces whatever is at the destination, a folder
-included, with no condition: pass the version read last to make it
-conditional.
+A copy or move with `overwrite=true` would delete the old destination into
+the trash bin under the same kind of name (measured on 34.0.4), so with the
+switch on it is refused (see above) and never takes part in this. Without the
+switch it behaves as upstream: `overwrite=true` without `if_destination_match`
+replaces whatever is at the destination, a folder included.
 
 This does not promise that nothing is ever deleted for good. Nextcloud can still
 delete permanently in cases no client can see beforehand: an admin-set
@@ -2200,10 +2204,12 @@ delete stays refused until one of them leaves the bin. Nextcloud lists both
 under the same `<name>.d<time>` when two pages of one name, in two collectives
 (or a page and an own file), were deleted in the same second, and its own
 restore by that id takes whichever trash answers first, so neither entry can be
-told apart or restored safely by id. The way out is in Deleted files in the
-Nextcloud Files app: a person restores one of the two. The refusal says so
-without naming the file; any other unclear listing only asks a person to look
-at Deleted files. `nc_webdav_restore_from_trash` refuses such an id with
+told apart or restored safely by id. A person has to look at Deleted files in the
+Nextcloud Files app. Nothing needs to be deleted for good: the two entries may
+simply stay until Nextcloud's trash retention removes them, and deleting works
+again then (with `trashbin_retention_obligation` set to `30, 30`, after 30
+days; with the default `auto`, only once space runs low after 30 days). The refusal says so without naming the file; any
+other unclear listing only asks a person to look at Deleted files. `nc_webdav_restore_from_trash` refuses such an id with
 nothing sent.
 
 For a file in someone
@@ -2258,9 +2264,8 @@ the status, never the URL. With `LOG_FORMAT=json` that call line carries the
 tool's arguments (paths, titles) as a field by design; with the default text
 format it does not.
 
-`nc_webdav_copy_resource` keeps its rule from above: `overwrite=true` needs
-`if_destination_match`, which then replaces that exact version of the
-destination.
+`nc_webdav_copy_resource` follows the same rule: `overwrite=true` and
+`if_destination_match` are refused, so a copy never replaces anything.
 
 ### Email reminders with the switch on
 

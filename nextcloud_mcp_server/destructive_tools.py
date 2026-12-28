@@ -6,11 +6,12 @@ With ``MCP_DISABLE_DESTRUCTIVE_TOOLS=true`` every tool annotated
 to trash, restoring, removing a tag -- are not marked destructive and stay
 available, so an agent can still tidy up while nothing it does is permanent.
 
-The same switch refuses the forced overwrites that replace a file without
-checking which version it replaces: ``nc_webdav_write_file`` with
-``if_match="*"``, and ``nc_webdav_move_resource`` / ``nc_webdav_copy_resource``
-with ``overwrite=True`` but no ``if_destination_match``. The etag-guarded forms
-stay available, so an agent can still change a file it has read.
+The same switch refuses ``nc_webdav_write_file`` with ``if_match="*"``, which
+replaces a file without checking which version it replaces; the etag-guarded
+write stays available, so an agent can still change a file it has read. A move
+or copy never replaces anything at its destination: ``overwrite=True`` and
+``if_destination_match`` are refused for both, and the request carries
+``Overwrite: F``, so a file that appears there at the last moment is kept.
 
 It also hides and refuses the tools that act towards other people in the
 user's name (``SENDING_TOOLS``): sending mail, creating or widening shares,
@@ -352,6 +353,15 @@ def _names_attendees(value: Any) -> bool:
     return bool(value)
 
 
+# A copy never replaces anything while the switch is on, with or without the
+# destination's etag as condition: replacing deletes the old file.
+COPY_REPLACE_REFUSAL = (
+    "a copy may not replace anything at the destination. If a file with that "
+    "name is already there, choose another name, or ask the user whether the "
+    "old one should go to the trash first. Nothing was copied."
+)
+
+
 def blocked_call_reason(name: str, arguments: dict[str, Any]) -> str | None:
     """Why this call is refused while the switch is on, or None."""
     # Multi-action tools whose delete branch carries no destructive_hint. Only
@@ -409,15 +419,11 @@ def blocked_call_reason(name: str, arguments: dict[str, Any]) -> str | None:
             "a move may not replace anything at the destination. Choose a free "
             "destination. Nothing was moved."
         )
-    if name in ("nc_webdav_move_resource", "nc_webdav_copy_resource"):
-        if _lax_true(arguments.get("overwrite")) and arguments.get(
-            "if_destination_match"
-        ) in (None, ""):
-            return (
-                "overwrite=True without if_destination_match replaces the "
-                "destination whatever version it is. Pass the destination's "
-                "etag as if_destination_match, or choose a free destination."
-            )
+    if name == "nc_webdav_copy_resource" and (
+        _lax_true(arguments.get("overwrite"))
+        or arguments.get("if_destination_match") not in (None, "")
+    ):
+        return COPY_REPLACE_REFUSAL
     return None
 
 

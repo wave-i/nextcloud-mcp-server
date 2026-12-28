@@ -1107,9 +1107,6 @@ async def test_destination_precondition_uri_carries_base_url_subpath(mocker, met
     async with _recording_client("https://nc.example.com/cloud", requests) as http:
         client = WebDAVClient(http, "testuser")
         client._principal_discovered = True
-        # The overwrite's turn with trash deletes is tested elsewhere.
-        mocker.patch.object(client, "_replace_preflight", AsyncMock(return_value=None))
-        mocker.patch.object(client, "_server_second_now", AsyncMock(return_value=3))
         await getattr(client, method)(
             "a/old.txt", "b/new #1.txt", overwrite=True, if_destination_match="e1"
         )
@@ -1553,16 +1550,9 @@ def _move_client(mocker):
     client._principal_discovered = True
     mock_response = AsyncMock()
     mock_response.status_code = 204
-    # An overwrite first reads the server's second from a Date (it takes its
-    # turn with trash deletes, see move_to_trash); the MOVE/COPY is the last call.
     mock_response.headers = {"date": "Thu, 01 Jan 1970 00:00:02 GMT"}
     mock_response.raise_for_status = mocker.Mock()
     mock_http_client.request = AsyncMock(return_value=mock_response)
-    # What an overwrite does around the MOVE/COPY (its turn with trash
-    # deletes: the bin, the destination, a fresh read) is tested in
-    # tests/unit/server/test_nc34_round75.py; here the MOVE/COPY is the call.
-    mocker.patch.object(client, "_replace_preflight", AsyncMock(return_value=None))
-    mocker.patch.object(client, "_server_second_now", AsyncMock(return_value=3))
     return client, mock_http_client
 
 

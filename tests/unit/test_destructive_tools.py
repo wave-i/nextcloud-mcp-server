@@ -161,7 +161,16 @@ _FORCED = [
         "nc_webdav_copy_resource",
         {"source_path": "a", "destination_path": "b", "overwrite": "on"},
     ),
-    # A move may not replace anything, even an etag-checked version.
+    # A copy or move may not replace anything, even an etag-checked version.
+    (
+        "nc_webdav_copy_resource",
+        {
+            "source_path": "a",
+            "destination_path": "b",
+            "overwrite": True,
+            "if_destination_match": '"abc"',
+        },
+    ),
     (
         "nc_webdav_move_resource",
         {
@@ -188,15 +197,6 @@ _GUARDED = [
     (
         "nc_webdav_copy_resource",
         {"source_path": "a", "destination_path": "b", "overwrite": 0},
-    ),
-    (
-        "nc_webdav_copy_resource",
-        {
-            "source_path": "a",
-            "destination_path": "b",
-            "overwrite": True,
-            "if_destination_match": '"abc"',
-        },
     ),
 ]
 

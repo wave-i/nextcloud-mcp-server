@@ -1905,17 +1905,12 @@ def configure_webdav_tools(mcp: MCPServer):
             # everything else as unclear).
             unclear = bool(result.get("unclear")) or result.get("status_code") != 201
         else:
-            try:
-                result = await client.webdav.move_resource(
-                    source_path,
-                    destination_path,
-                    overwrite,
-                    if_destination_match=if_destination_match,
-                )
-            except FileTrashUnavailableError as e:
-                # An overwrite that could collide in the trash bin, or one
-                # that waits for an earlier send without an answer.
-                raise ToolError(f"Refused: {e}") from e
+            result = await client.webdav.move_resource(
+                source_path,
+                destination_path,
+                overwrite,
+                if_destination_match=if_destination_match,
+            )
             unclear = bool(result.get("unclear"))
         status_code = result.get("status_code")
         return MoveResourceResponse(
@@ -1945,8 +1940,11 @@ def configure_webdav_tools(mcp: MCPServer):
     ) -> CopyResourceResponse:
         """Copy a file or directory in NextCloud.
 
-        With overwrite, the file replaced goes into the trash bin, so such a
-        copy runs one at a time with trash deletes and may wait a second.
+        When the server sets MCP_DISABLE_DESTRUCTIVE_TOOLS, a copy never
+        replaces anything: ``overwrite=True`` and ``if_destination_match`` are
+        refused before anything is sent. If a file with that name is already
+        there, choose another name, or ask the user whether the old one should
+        go to the trash first.
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and either
         the source or destination path (or one of their ancestor folders)
@@ -1991,21 +1989,26 @@ def configure_webdav_tools(mcp: MCPServer):
         # An overwrite replaces the destination, deleting what is inside it.
         policy.check_contents(destination_path)
 
-        try:
-            result = await client.webdav.copy_resource(
-                source_path,
-                destination_path,
-                overwrite,
-                if_destination_match=if_destination_match,
-            )
-        except FileTrashUnavailableError as e:
-            raise ToolError(f"Refused: {e}") from e
+        result = await client.webdav.copy_resource(
+            source_path,
+            destination_path,
+            overwrite,
+            if_destination_match=if_destination_match,
+        )
         status_code = result.get("status_code")
+        message = result.get("message")
+        if status_code == 412 and destructive_tools_disabled():
+            # Sent with Overwrite: F, the destination exists (it may have
+            # appeared after the agent looked).
+            message = (
+                "A file with that name is already there. Choose another name, or "
+                "ask the user whether the old one should go to the trash first. "
+                "Nothing was copied."
+            )
         return CopyResourceResponse(
-            success=status_code not in _WEBDAV_CONFLICT_STATUSES
-            and not result.get("unclear"),
+            success=status_code not in _WEBDAV_CONFLICT_STATUSES,
             status_code=status_code,
-            message=result.get("message"),
+            message=message,
             source_path=source_path,
             destination_path=destination_path,
             overwrite=overwrite,
@@ -2444,8 +2447,9 @@ def configure_webdav_tools(mcp: MCPServer):
             raise ToolError(
                 f"Refused: more than one trash entry has the id {entry_id!r}, so "
                 "it is unclear which one a restore would bring back. Nothing was "
-                "restored. Ask the user to restore the right one in Deleted files "
-                "in the Nextcloud Files app."
+                "restored. A person has to look at Deleted files in the Nextcloud "
+                "Files app. Nothing needs to be deleted for good: the entries may "
+                "stay until Nextcloud's trash retention removes them."
             )
         match = matching[0]
 

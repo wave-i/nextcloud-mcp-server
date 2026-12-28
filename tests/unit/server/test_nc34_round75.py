@@ -420,7 +420,7 @@ async def test_an_unconfirmed_delete_still_holds_the_next_one_back(mocker):
     assert CLOCK.waits == [1]
 
 
-async def test_a_lost_answer_holds_the_next_delete_back_by_the_time_it_took(mocker):
+async def test_a_lost_answer_does_not_hold_back_a_delete_of_another_name(mocker):
     nc = Nextcloud(OTHER_NAMES)
     real = nc.__call__
 
@@ -441,23 +441,9 @@ async def test_a_lost_answer_holds_the_next_delete_back_by_the_time_it_took(mock
 
     assert one["recovery"] == "unclear_delete"
     assert "may still be carried out" in one["detail"]
-    # It had landed: A/x.txt is gone, so the next delete goes ahead, in a
-    # later second than the first read after it.
+    # Another name cannot take x.txt's trash name: it goes ahead at once.
     assert two["recovery"] == "confirmed"
-    assert CLOCK.waits == [1]
-
-
-async def test_a_trash_delete_waits_after_an_own_copy_over_another_name(mocker):
-    nc = Nextcloud(OTHER_NAMES)
-    client = _client(mocker, nc)
-
-    await client.copy_resource(
-        "new.txt", "B/y.txt", True, if_destination_match='"35aa"'
-    )
-    result = await client.move_to_trash("A/x.txt")
-
-    assert result["recovery"] == "confirmed"
-    assert CLOCK.waits == [1]
+    assert CLOCK.waits == []
 
 
 async def test_an_entry_dated_ahead_of_the_server_refuses(mocker):
@@ -595,24 +581,10 @@ async def test_the_machine_clock_is_not_used(mocker):
 # --- the same class elsewhere: a copy or move that replaces its destination ---
 #
 # Measured on Nextcloud 34.0.4: a COPY with Overwrite: T over a file (also
-# with the destination ETag as condition, which the switch allows) puts the
-# old destination into the trash bin as <name>.d<second>, just like a DELETE.
-
-
-async def test_a_copy_over_a_file_waits_after_an_own_trash_delete(mocker):
-    files = {**TWO, "new.txt": _file("50", "new content")}
-    nc = Nextcloud(files)
-    client = _client(mocker, nc)
-
-    await client.move_to_trash("A/notes.txt")
-    result = await client.copy_resource(
-        "new.txt", "B/notes.txt", True, if_destination_match='"33aa"'
-    )
-
-    assert result["status_code"] == 204
-    assert CLOCK.waits == [1]
-    assert nc.lost == []
-    assert _payloads(nc) == {"from A", "from B"}
+# with the destination ETag as condition) puts the old destination into the
+# trash bin as <name>.d<second>, just like a DELETE. With the switch on the
+# tools refuse such a copy. Without it (as here, the client called directly)
+# a later trash delete still sees the entry and waits.
 
 
 async def test_a_trash_delete_waits_after_an_own_copy_over_a_file(mocker):
@@ -654,56 +626,6 @@ async def test_without_overwrite_nothing_waits_or_looks(mocker, verb):
 
     assert sent == [verb.split("_")[0].upper()]
     assert CLOCK.waits == []
-
-
-async def test_an_overwrite_without_a_clear_server_time_changes_nothing(mocker):
-    nc = Nextcloud({**TWO, "new.txt": _file("50", "new")})
-    sent: list[str] = []
-
-    async def undated(request: httpx2.Request) -> httpx2.Response:
-        sent.append(request.method)
-        response = await nc(request)
-        headers = {k: v for k, v in response.headers.items() if k != "date"}
-        return httpx2.Response(
-            response.status_code, content=response.content, headers=headers
-        )
-
-    http = httpx2.AsyncClient(
-        base_url="http://nc", transport=httpx2.MockTransport(undated)
-    )
-    client: Any = WebDAVClient(http, "dot")
-    client._ensure_principal_id = mocker.AsyncMock()
-
-    with pytest.raises(FileTrashUnavailableError, match="no clear server time"):
-        await client.copy_resource(
-            "new.txt", "B/notes.txt", True, if_destination_match='"33aa"'
-        )
-
-    assert "COPY" not in sent
-    assert nc.files["B/notes.txt"]["payload"] == "from B"
-
-
-async def test_an_overwrite_waits_its_turn_behind_a_trash_delete(mocker):
-    nc = Nextcloud({**TWO, "new.txt": _file("50", "new")})
-    nc.hold_delete = anyio.Event()
-    trash, copy = _client(mocker, nc), _client(mocker, nc)
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(trash.move_to_trash, "A/notes.txt")
-        await anyio.wait_all_tasks_blocked()
-        tg.start_soon(
-            lambda: copy.copy_resource(
-                "new.txt", "B/notes.txt", True, if_destination_match='"33aa"'
-            )
-        )
-        await anyio.wait_all_tasks_blocked()
-        assert not any(line.startswith("copy") for line in nc.log)
-        nc.hold_delete.set()
-
-    assert nc.log.index("delete A/notes.txt") < nc.log.index(
-        "copy new.txt -> B/notes.txt"
-    )
-    assert nc.lost == []
 
 
 # --- 2. every trash row agrees with itself ------------------------------------

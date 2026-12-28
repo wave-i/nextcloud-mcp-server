@@ -1,10 +1,11 @@
-"""Round 76 of the trash and overwrite guard (review of PR 460).
+"""Round 76 of the trash guard (review of PR 460).
 
-1. The floor for the next operation comes from a read that starts after the
-   operation ended: Apache's Date is the start of the request, Nextcloud takes
-   the trash entry's second later. Overwrites run the same checks as deletes.
-2. A send without an answer blocks every later delete and overwrite of that
-   user until a look shows it cannot land any more.
+1. The floor for the next delete comes from a read that starts after the
+   delete ended: Apache's Date is the start of the request, Nextcloud takes
+   the trash entry's second later.
+2. A send without an answer blocks every later delete of that user that could
+   get the same trash name, until a look shows it cannot land any more.
+   With the switch on, a copy never replaces anything (28 Dec decision).
 3. What the first look showed holds for the whole call, waits included.
 4. Confirmation keeps each row's kind and size and needs every old row.
 6. Hrefs with control characters or broken escapes, and empty property
@@ -129,117 +130,6 @@ async def test_without_the_read_after_the_second_delete_would_collide(mocker):
     assert nc.lost == ["from A"]
 
 
-async def test_a_slow_overwrite_holds_the_next_delete_back(mocker):
-    nc = Apache({**TWO, "new.txt": _file("50", "new")})
-    nc.slow = {1}
-    nc.raw_listing = _hidden
-    client = _client(mocker, nc)
-
-    copied = await client.copy_resource(
-        "new.txt", "B/notes.txt", True, if_destination_match='"33aa"'
-    )
-    result = await client.move_to_trash("A/notes.txt")
-
-    assert copied["status_code"] == 204
-    assert result["recovery"] == "none"
-    assert CLOCK.waits == [1]
-    assert nc.lost == []
-    assert _payloads(nc) == {"from A", "from B"}
-
-
-@pytest.mark.parametrize("slow", [set(), {1}, {2}, {1, 2}], ids=str)
-async def test_two_conditional_overwrites_of_one_name_keep_both(mocker, slow):
-    # The review's pair: two files named notes.txt replaced one after the
-    # other. Both replaced versions stay in the trash bin.
-    nc = Apache({**TWO, "new.txt": _file("50", "new")})
-    nc.slow = slow
-    client = _client(mocker, nc)
-
-    one = await client.copy_resource(
-        "new.txt", "A/notes.txt", True, if_destination_match='"32aa"'
-    )
-    two = await client.copy_resource(
-        "new.txt", "B/notes.txt", True, if_destination_match='"33aa"'
-    )
-
-    assert one["status_code"] == two["status_code"] == 204
-    assert nc.lost == []
-    assert _payloads(nc) == {"from A", "from B"}
-    assert nc.files["A/notes.txt"]["payload"] == "new"
-    assert nc.files["B/notes.txt"]["payload"] == "new"
-
-
-async def test_an_overwrite_waits_for_a_same_name_entry_of_this_second(mocker):
-    nc = Nextcloud(
-        {**TWO, "new.txt": _file("50", "new")},
-        {"notes.txt.d2": ("notes.txt", "box/notes.txt", 2, "box")},
-    )
-
-    await _client(mocker, nc).copy_resource(
-        "new.txt", "A/notes.txt", True, if_destination_match='"32aa"'
-    )
-
-    assert CLOCK.waits == [1]
-    assert nc.lost == []
-    assert _payloads(nc) == {"box", "from A"}
-
-
-async def test_an_overwrite_with_an_unreadable_bin_changes_nothing(mocker):
-    nc = Nextcloud({**TWO, "new.txt": _file("50", "new")})
-    twice = trash_entry_xml("notes.txt.d1", "notes.txt")
-    nc.raw_listing = lambda nc: trash_xml(twice, twice)
-
-    with pytest.raises(FileTrashUnavailableError) as refused:
-        await _client(mocker, nc).copy_resource(
-            "new.txt", "A/notes.txt", True, if_destination_match='"32aa"'
-        )
-
-    assert "A person can restore one of them" in str(refused.value)
-    assert not any(line.startswith("copy") for line in nc.log)
-    assert nc.files["A/notes.txt"]["payload"] == "from A"
-
-
-async def test_an_overwrite_whose_destination_changes_in_the_wait_is_refused(mocker):
-    nc = Nextcloud(
-        {**TWO, "new.txt": _file("50", "new")},
-        {"notes.txt.d2": ("notes.txt", "box/notes.txt", 2, "box")},
-    )
-
-    def replaced(nc: Nextcloud, name: str, number: int) -> None:
-        if name == "A/notes.txt" and number == 2:
-            nc.files[name] = _file("777", "someone else's")
-
-    nc.look_hook = replaced
-
-    with pytest.raises(FileTrashUnavailableError, match="changed while"):
-        await _client(mocker, nc).copy_resource("new.txt", "A/notes.txt", True)
-
-    assert not any(line.startswith("copy") for line in nc.log)
-
-
-async def test_the_copy_tool_reports_an_overwrite_refusal(mocker, switch_on):  # noqa: F811
-    nc = Nextcloud({**TWO, "new.txt": _file("50", "new")})
-    nc.raw_listing = lambda nc: b"not xml"
-    mcp = _server(mocker, _client(mocker, nc))
-    mocker.patch(
-        "nextcloud_mcp_server.server.webdav._access_policy",
-        mocker.AsyncMock(return_value=mocker.MagicMock(is_excluded=lambda p: False)),
-    )
-
-    with pytest.raises(Exception, match="Refused: this account's trash bin"):
-        await mcp.call_tool(
-            "nc_webdav_copy_resource",
-            {
-                "source_path": "new.txt",
-                "destination_path": "A/notes.txt",
-                "overwrite": True,
-                "if_destination_match": '"32aa"',
-            },
-        )
-
-    assert not any(line.startswith("copy") for line in nc.log)
-
-
 # --- 2. a send without an answer ----------------------------------------------
 
 
@@ -258,8 +148,6 @@ async def test_a_lost_delete_blocks_until_it_lands_late(mocker):
         assert "got no answer" in str(held.value)
         assert "Deleted files" in str(held.value)
         assert "restart" in str(held.value)
-    with pytest.raises(FileTrashUnavailableError, match="got no answer"):
-        await client.copy_resource("A/notes.txt", "B/notes.txt", True)
     assert nc.ops == 1
 
     nc.land("A/notes.txt")  # Nextcloud carries it out after all
@@ -287,19 +175,22 @@ async def test_a_lost_delete_of_a_file_clears_once_the_file_is_another_version(
 
 
 async def test_a_lost_delete_of_a_folder_clears_only_once_it_is_gone(mocker):
-    nc = Apache({"": ROOT, "box": {**DIR, "id": "40"}, "x.txt": _file("41", "x")})
+    nc = Apache(
+        {"": ROOT, "box": {**DIR, "id": "40", "payload": "<folder>"},
+         "A": {**DIR, "id": "30"}, "A/box": {**DIR, "id": "41", "payload": "<folder>"}}
+    )  # fmt: skip
     nc.lose = {1}
     client = _client(mocker, nc)
     await client.move_to_trash("box")
 
     # Edited, it is still a folder there: a late DELETE (no condition) would
-    # take it, so nothing else goes out.
+    # take it, so nothing of that name goes out.
     nc.files["box"]["etag"] = "&quot;ed17ed&quot;"
     with pytest.raises(FileTrashUnavailableError, match="got no answer"):
-        await client.move_to_trash("x.txt")
+        await client.move_to_trash("A/box")
 
     nc.land("box")
-    result = await client.move_to_trash("x.txt")
+    result = await client.move_to_trash("A/box")
 
     assert result["recovery"] == "confirmed"
 
@@ -318,27 +209,8 @@ async def test_a_pending_delete_of_one_user_does_not_hold_another_user(mocker):
     assert set(_trash_state().pending) == {"dot"}
     # Its look would be in someone's own files: it neither clears dot's
     # marker nor is held by it.
-    await other._settle_pending(_trash_state())
+    await other._settle_pending(_trash_state(), "notes.txt")
     assert set(_trash_state().pending) == {"dot"}
-
-
-async def test_a_lost_overwrite_is_unclear_and_blocks_until_clear(mocker):
-    nc = Apache({**TWO, "new.txt": _file("50", "new")})
-    nc.lose = {1}
-    client = _client(mocker, nc)
-
-    result = await client.copy_resource(
-        "new.txt", "A/notes.txt", True, if_destination_match='"32aa"'
-    )
-
-    assert result["unclear"] is True
-    assert "may still be carried out" in result["message"]
-    with pytest.raises(FileTrashUnavailableError, match="got no answer"):
-        await client.move_to_trash("B/notes.txt")
-
-    nc.land("A/notes.txt")
-    assert (await client.move_to_trash("B/notes.txt"))["recovery"] == "confirmed"
-    assert nc.lost == []
 
 
 async def test_a_request_that_never_left_is_a_refusal_and_holds_nothing(mocker):
@@ -586,8 +458,9 @@ async def test_a_restore_by_an_id_of_two_entries_sends_nothing(mocker, switch_on
     with pytest.raises(Exception, match="more than one trash entry") as refused:
         await mcp.call_tool("nc_webdav_restore_from_trash", {"entry_id": "x.md.d1"})
 
-    assert "Deleted files" in str(refused.value)
-    assert "permanently" not in str(refused.value)
+    assert "A person has to look at Deleted files" in str(refused.value)
+    assert "Nothing needs to be deleted for good" in str(refused.value)
+    assert "restore the right one" not in str(refused.value)
     webdav.restore_from_trash.assert_not_called()
 
 
@@ -636,55 +509,6 @@ async def test_a_long_own_name_listed_by_its_bare_name_is_not_confirmed(mocker):
     assert result["entry_ids"] == []
 
 
-async def test_an_overwrite_after_a_delete_of_unclear_time_waits(mocker):
-    # The listing after the delete has no real Date, and the bin shows
-    # nothing (an owner's bin): the overwrite takes the second of its own
-    # first listing as the floor, so it cannot land in the delete's second.
-    nc = Apache({**TWO, "new.txt": _file("50", "new")})
-    nc.raw_listing = _hidden
-    real = nc.__call__
-    bad: list[int] = []
-
-    async def impossible(request: httpx2.Request) -> httpx2.Response:
-        response = await real(request)
-        if nc.log[-1] == "listing" and nc.ops == 1 and not bad:
-            bad.append(1)
-            headers = {**response.headers, "date": "Mon, 31 Feb 2026 10:00:00 GMT"}
-            return httpx2.Response(207, content=response.content, headers=headers)
-        return response
-
-    http = httpx2.AsyncClient(
-        base_url="http://nc", transport=httpx2.MockTransport(impossible)
-    )
-    client: Any = WebDAVClient(http, "dot")
-    client._ensure_principal_id = mocker.AsyncMock()
-
-    assert (await client.move_to_trash("A/notes.txt"))["recovery"] == "unreadable"
-    await client.copy_resource(
-        "new.txt", "B/notes.txt", True, if_destination_match='"33aa"'
-    )
-
-    assert CLOCK.waits == [1]
-    assert nc.lost == []
-    assert _payloads(nc) == {"from A", "from B"}
-
-
-async def test_an_overwrite_long_past_does_not_slow_the_next_delete(mocker):
-    # The look after the copy fixes its second, so a delete a second later
-    # need not wait (without it, the next call would wait for safety).
-    nc = Nextcloud({**OTHER_NAMES})
-    client = _client(mocker, nc)
-
-    await client.copy_resource(
-        "new.txt", "B/y.txt", True, if_destination_match='"35aa"'
-    )
-    CLOCK.now += 1
-    result = await client.move_to_trash("A/x.txt")
-
-    assert result["recovery"] == "confirmed"
-    assert CLOCK.waits == []
-
-
 @pytest.mark.parametrize("status", [500, 502, 504])
 async def test_a_5xx_to_a_delete_holds_back_like_no_answer(mocker, status):
     # A gateway gave up waiting; Nextcloud carries the DELETE out afterwards.
@@ -716,27 +540,131 @@ async def test_a_4xx_to_a_delete_holds_nothing_back(mocker):
     assert (await client.move_to_trash("B/notes.txt"))["recovery"] == "confirmed"
 
 
-async def test_a_5xx_to_an_overwrite_is_unclear_and_holds_back(mocker):
+async def test_a_lost_delete_holds_back_only_its_own_trash_name(mocker):
+    # Different names cannot displace each other in the trash bin.
+    nc = Apache(OTHER_NAMES)
+    nc.lose = {1}
+    client = _client(mocker, nc)
+
+    await client.move_to_trash("A/x.txt")
+    result = await client.move_to_trash("B/y.txt")
+
+    assert result["recovery"] == "confirmed"
+    assert set(_trash_state().pending) == {"dot"}
+
+
+async def test_a_lost_delete_holds_back_a_name_shortened_to_the_same(mocker):
+    first = "a" * 130 + "M" + "b" * 130 + ".txt"
+    second = "a" * 130 + "N" + "b" * 130 + ".txt"
+    nc = Apache(
+        {"": ROOT, "A": {**DIR, "id": "30"}, f"A/{first}": _file("60", "first"),
+         second: _file("61", "second")}
+    )  # fmt: skip
+    nc.lose = {1}
+    client = _client(mocker, nc)
+
+    await client.move_to_trash(f"A/{first}")
+    with pytest.raises(FileTrashUnavailableError, match="got no answer"):
+        await client.move_to_trash(second)
+
+    assert nc.ops == 1
+
+
+async def test_once_cleared_by_absence_the_time_counts_as_unclear(mocker):
+    # The file can be gone before its trash entry is written: the next
+    # delete waits past the second of a fresh trash listing.
+    nc = Apache(TWO)
+    nc.lose = {1}
+    nc.raw_listing = _hidden
+    client = _client(mocker, nc)
+    await client.move_to_trash("A/notes.txt")
+    nc.land("A/notes.txt")
+
+    result = await client.move_to_trash("B/notes.txt")
+
+    assert result["recovery"] == "none"
+    assert CLOCK.waits == [1]
+    assert nc.lost == []
+
+
+async def test_a_copy_onto_a_name_taken_at_the_last_moment_replaces_nothing(
+    mocker,
+    switch_on,  # noqa: F811
+):
+    # Free when the agent looked, taken when the COPY arrives: sent with
+    # Overwrite: F, Nextcloud answers 412 and keeps the file.
     nc = Nextcloud({**TWO, "new.txt": _file("50", "new")})
     real = nc.__call__
+    sent: list[str] = []
 
-    async def gateway(request: httpx2.Request) -> httpx2.Response:
+    async def spy(request: httpx2.Request) -> httpx2.Response:
         if request.method == "COPY":
-            nc.log.append("copy (504)")
-            return httpx2.Response(504)
+            sent.append(request.headers["Overwrite"])
+            nc.files["fresh.txt"] = _file("70", "someone else's")
         return await real(request)
 
-    http = httpx2.AsyncClient(
-        base_url="http://nc", transport=httpx2.MockTransport(gateway)
-    )
+    http = httpx2.AsyncClient(base_url="http://nc", transport=httpx2.MockTransport(spy))
     client: Any = WebDAVClient(http, "dot")
     client._ensure_principal_id = mocker.AsyncMock()
-
-    result = await client.copy_resource(
-        "new.txt", "A/notes.txt", True, if_destination_match='"32aa"'
+    mcp = _server(mocker, client)
+    mocker.patch(
+        "nextcloud_mcp_server.server.webdav._access_policy",
+        mocker.AsyncMock(return_value=mocker.MagicMock(is_excluded=lambda p: False)),
     )
 
-    assert result["unclear"] is True
-    assert "may still be carried out" in result["message"]
-    with pytest.raises(FileTrashUnavailableError, match="got no answer"):
-        await client.move_to_trash("B/notes.txt")
+    result = await mcp.call_tool(
+        "nc_webdav_copy_resource",
+        {"source_path": "new.txt", "destination_path": "fresh.txt"},
+    )
+    data = result[1] if isinstance(result, tuple) else result.structured_content
+
+    assert sent == ["F"]
+    assert data["success"] is False
+    assert data["status_code"] == 412
+    assert data["message"].startswith("A file with that name is already there.")
+    assert nc.files["fresh.txt"]["payload"] == "someone else's"
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [{"overwrite": True}, {"overwrite": True, "if_destination_match": '"32aa"'}],
+    ids=["unconditional", "conditional"],
+)
+@pytest.mark.parametrize("destination", ["A/notes.txt", "A"], ids=["file", "folder"])
+async def test_the_copy_tool_never_replaces_with_the_switch_on(
+    mocker,
+    switch_on,  # noqa: F811
+    arguments,
+    destination,
+):
+    nc = Nextcloud({**TWO, "new.txt": _file("50", "new")})
+    mcp = _server(mocker, _client(mocker, nc))
+
+    with pytest.raises(Exception) as refused:
+        await mcp.call_tool(
+            "nc_webdav_copy_resource",
+            {"source_path": "new.txt", "destination_path": destination, **arguments},
+        )
+
+    assert (
+        "nc_webdav_copy_resource: refused on this server because "
+        "MCP_DISABLE_DESTRUCTIVE_TOOLS is set. a copy may not replace anything at "
+        "the destination." in str(refused.value)
+    )
+    assert nc.log == []
+
+
+async def test_a_duplicate_id_asks_a_person_to_look_and_never_to_delete(mocker):
+    nc = Nextcloud({"": ROOT, "notes.txt": _file("9", "mine")})
+    twice = trash_entry_xml("old.txt.d1", "old.txt")
+    nc.raw_listing = lambda nc: trash_xml(twice, twice)
+
+    with pytest.raises(FileTrashUnavailableError) as refused:
+        await _client(mocker, nc).move_to_trash("notes.txt")
+
+    text = str(refused.value)
+    assert "A person has to look at Deleted files" in text
+    assert "Nothing needs to be deleted for good" in text
+    assert "may stay until Nextcloud's trash retention removes them" in text
+    assert "restore one" not in text
+    assert nc.deletes == []

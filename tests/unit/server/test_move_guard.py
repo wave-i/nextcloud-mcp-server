@@ -352,17 +352,31 @@ def test_overwriting_move_is_refused_before_lookup(arguments):
     assert reason.startswith("a move may not replace anything")
 
 
-def test_copy_keeps_its_etag_guarded_overwrite():
-    assert (
-        blocked_call_reason(
-            "nc_webdav_copy_resource",
-            {"overwrite": True, "if_destination_match": '"e1"'},
-        )
-        is None
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"overwrite": True},
+        {"overwrite": "yes"},
+        {"overwrite": True, "if_destination_match": '"e1"'},
+        {"if_destination_match": '"e1"'},
+    ],
+)
+def test_a_copy_that_could_replace_is_refused(arguments):
+    # Tim, 28 Dec: dot can move and copy files but not replace.
+    reason = blocked_call_reason(
+        "nc_webdav_copy_resource",
+        {"source_path": "a", "destination_path": "b", **arguments},
     )
-    assert (
-        blocked_call_reason("nc_webdav_copy_resource", {"overwrite": True}) is not None
-    )
+
+    assert reason is not None
+    assert reason.startswith("a copy may not replace anything at the destination.")
+    assert "ask the user whether the old one should go to the trash first" in reason
+
+
+@pytest.mark.parametrize("arguments", [{}, {"overwrite": False}])
+def test_a_copy_to_a_free_name_is_allowed(arguments):
+    call = {"source_path": "a", "destination_path": "b", **arguments}
+    assert blocked_call_reason("nc_webdav_copy_resource", call) is None
 
 
 # --- email reminders ---------------------------------------------------------
