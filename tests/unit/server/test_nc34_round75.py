@@ -709,7 +709,20 @@ def _bad_rows() -> dict[str, str]:
         "time-leading-zero": trash_entry_xml("notes.txt.d01", "box/notes.txt"),
         "empty-name": trash_entry_xml(".d1", "box/"),
         "slash-in-name": trash_entry_xml("a%2Fb.d1", "box/a/b", filename="a/b", href="a%2Fb.d1"),
-        "empty-location": trash_entry_xml("notes.txt.d1", ""),
+        # An empty location means "not known"; the rest must still agree.
+        "empty-location-name-not-the-id": trash_entry_xml(
+            "notes.txt.d1", "", filename="x.txt"
+        ),
+        "empty-location-time-not-the-id": trash_entry_xml(
+            "notes.txt.d1", "", filename="notes.txt", deleted="7"
+        ),
+        "empty-location-no-name": trash_entry_xml(".d1", "", filename=""),
+        # A nested name reads as None, and f"{None}.d1" is "None.d1".
+        "empty-location-name-nested": trash_entry_xml(
+            "None.d1", "", filename="<nc:x>None</nc:x>"
+        ),
+        "location-only-a-space": trash_entry_xml("notes.txt.d1", " "),
+        "location-with-a-child": trash_entry_xml("notes.txt.d1", "<nc:x/>"),
         "size-not-a-number": trash_entry_xml("notes.txt.d1", "box/notes.txt").replace(
             "<d:getcontentlength>1<", "<d:getcontentlength>-1<"
         ),
@@ -751,6 +764,126 @@ async def test_a_contradictory_row_after_the_delete_confirms_nothing(mocker, row
     assert result["recovery"] == "unreadable"
     assert result["entry_ids"] == []
     assert len(nc.deletes) == 1
+
+
+# --- a page Collectives cannot place ------------------------------------------
+#
+# Measured on Nextcloud 34.0.4 (Collectives 4.7.1): a member's trash bin also
+# lists the pages anybody deleted in a shared collective, and for a page whose
+# row Collectives cannot find (its name was shortened, or the row is gone) it
+# sends an empty original location in the 200 block. The file name and the
+# deletion time still make up the id.
+
+# The page name plus ".d<time>" is over 250 bytes, so Nextcloud shortens the
+# trash file's name, sends the shortened name as the file name, and the
+# Collectives row (kept under the full name) is not found.
+LONG_PAGE = "L" * 246 + ".md"
+PAGE = _nc_trash_filename(LONG_PAGE, 1).removesuffix(".d1")
+UNPLACED = {f"{PAGE}.d1": (PAGE, "", 1, "a page")}
+OWN = {
+    "": ROOT,
+    "own.txt": _file("41", "own"),
+    "Box": {**DIR, "id": "42", "payload": "<folder>"},
+}
+
+
+def test_nextcloud_sends_such_a_row_as_measured():
+    row = trash_entry_xml(f"{PAGE}.d1", "", filename=PAGE)
+    assert "<nc:trashbin-original-location></nc:trashbin-original-location>" in row
+    assert PAGE != LONG_PAGE
+    assert _nc_trash_filename(PAGE, 1) == f"{PAGE}.d1"
+
+
+@pytest.mark.parametrize("path", ["own.txt", "Box"])
+async def test_an_unplaced_page_in_the_bin_does_not_block_own_deletes(mocker, path):
+    nc = Nextcloud(OWN, UNPLACED)
+
+    result = await _client(mocker, nc).move_to_trash(path)
+
+    assert result["recovery"] == "confirmed"
+    assert result["entry_ids"] == [f"{path}.d2"]
+    assert nc.bin[f"{PAGE}.d1"] == UNPLACED[f"{PAGE}.d1"]
+
+
+async def test_a_new_entry_whose_location_is_not_known_is_not_confirmed(mocker):
+    nc = Nextcloud(OWN)
+    nc.raw_listing = lambda nc: trash_xml(
+        *(
+            trash_entry_xml(entry_id, "", filename=name, deleted=str(second))
+            for entry_id, (name, _, second, _) in nc.bin.items()
+        )
+    )
+
+    result = await _client(mocker, nc).move_to_trash("own.txt")
+
+    assert result["recovery"] == "none"
+    assert result["entry_ids"] == []
+    assert len(nc.deletes) == 1
+
+
+async def test_an_own_entry_without_its_row_names_no_folder_and_is_not_confirmed(
+    mocker,
+):
+    # The own-files trash without its files_trash row falls back to the bare
+    # name as location (LegacyTrashBackend::mapTrashItem), never to "".
+    nc = Nextcloud(TWO)
+    nc.raw_listing = lambda nc: trash_xml(
+        *(
+            trash_entry_xml(entry_id, name, filename=name, deleted=str(second))
+            for entry_id, (name, _, second, _) in nc.bin.items()
+        )
+    )
+
+    result = await _client(mocker, nc).move_to_trash("A/notes.txt")
+
+    assert result["recovery"] == "none"
+    assert result["entry_ids"] == []
+
+
+async def test_an_unplaced_entry_of_the_same_name_still_holds_the_delete_back(mocker):
+    nc = Nextcloud(
+        TWO, {f"notes.txt.d{CLOCK.now}": ("notes.txt", "", CLOCK.now, "page")}
+    )
+
+    result = await _client(mocker, nc).move_to_trash("A/notes.txt")
+
+    assert result["recovery"] == "confirmed"
+    assert CLOCK.waits == [1]
+    assert nc.lost == []
+
+
+async def test_an_unplaced_entry_that_changes_during_the_delete_is_seen(mocker):
+    nc = Nextcloud(OWN, UNPLACED)
+
+    def placed_meanwhile(nc: Nextcloud) -> None:
+        if nc.deletes:
+            nc.bin[f"{PAGE}.d1"] = (PAGE, f"Pages/{PAGE}", 1, "a page")
+
+    nc.on_listing = placed_meanwhile
+
+    result = await _client(mocker, nc).move_to_trash("own.txt")
+
+    assert result["recovery"] == "unreadable"
+    assert result["entry_ids"] == []
+
+
+async def test_two_entries_with_one_id_still_refuse_and_say_what_helps(mocker):
+    # Two collectives (or a collective and the own files) with a page of one
+    # name deleted in one second: Nextcloud lists both under one id and its
+    # own restore by id takes whichever backend answers first.
+    nc = Nextcloud(OWN)
+    twice = trash_entry_xml(f"{PAGE}.d1", "", filename=PAGE)
+    nc.raw_listing = lambda nc: trash_xml(
+        twice, twice.replace("1</d:getcontentlength>", "2</d:getcontentlength>")
+    )
+
+    with pytest.raises(FileTrashUnavailableError) as refused:
+        await _client(mocker, nc).move_to_trash("own.txt")
+
+    assert "names an entry twice" in str(refused.value)
+    assert "Deleted files" in str(refused.value)
+    assert PAGE not in str(refused.value)
+    assert nc.deletes == []
 
 
 def _good_rows(nc: Nextcloud) -> str:

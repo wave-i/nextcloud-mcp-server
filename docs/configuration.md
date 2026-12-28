@@ -2139,11 +2139,35 @@ answer other than 204, an error, or none).
 The listing is read as strictly as a look: every block 200 or 404, the bin
 itself once with the four properties asked for in one empty 404 block, each
 entry once with its name, original location and deletion time in the 200
-block (plain, not empty) and its size there or alone in an empty 404 block
-(a folder). Each entry must agree with itself: its id is the name Nextcloud
-gives it (`<name>.d<time>`, shortened in the middle past 250 bytes as
-Nextcloud does), and its original location ends in its name. A listing that
-does not refuses before the delete, and after it means `unreadable`. For a file in someone
+block (plain; name and time not empty) and its size there or alone in an
+empty 404 block (a folder). Each entry must agree with itself: its id is the
+name Nextcloud gives it (`<name>.d<time>`, shortened in the middle past 250
+bytes as Nextcloud does), and its original location ends in its name. A
+listing that does not refuses before the delete, and after it means
+`unreadable`.
+
+An original location that is sent in the 200 block but empty means "not
+known". A member's trash bin also lists the pages anybody deleted in a shared
+collective, and Collectives sends such an empty location for a page whose row
+it cannot find: its name was shortened past 250 bytes, or the row is gone
+(measured on 34.0.4 with Collectives 4.7.1). Such an entry is kept: its id must
+still agree with its name and time, it still counts for the same-name second
+and for "an entry changed during the delete", but it never stands for a deleted
+path, so a new entry of that kind gives `none`. The own-files trash never sends
+an empty location: without its row it falls back to the bare name. A location
+left out, in the 404 block, with an element inside, or not ending in the name
+is still refused.
+
+Two entries with one id are refused too, before the delete, and every trash
+delete stays refused until one of them leaves the bin. Nextcloud lists both
+under the same `<name>.d<time>` when two pages of one name, in two collectives
+(or a page and an own file), were deleted in the same second, and its own
+restore by that id takes whichever trash answers first, so neither entry can be
+told apart or restored safely by id. The way out is in Deleted files in the
+Nextcloud Files app: restore one of the two, or delete it from the trash bin.
+The refusal says so without naming the file.
+
+For a file in someone
 else's share, a new entry in the account's own trash bin is the only sign it
 can see: whether the owner's copy is there cannot be checked from the account,
 and the answer says so. Keep `trashbin_size` unset, and note that the default

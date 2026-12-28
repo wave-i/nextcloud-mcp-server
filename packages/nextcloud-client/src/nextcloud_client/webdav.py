@@ -805,10 +805,14 @@ _TRASHABLE_MOUNT_TYPES = frozenset({"", "shared", "collective"})
 
 
 class _TrashRow(NamedTuple):
-    """One trash entry as Nextcloud 34 lists it."""
+    """One trash entry as Nextcloud 34 lists it.
+
+    ``location`` is None when Nextcloud sends it empty: it does not know it.
+    Such an entry never stands for a deleted path.
+    """
 
     filename: str
-    location: str
+    location: str | None
     deleted_at: int
 
 
@@ -823,6 +827,13 @@ class _TrashListing(NamedTuple):
 # waits at most _TRASH_LOCK_WAIT seconds for the one before it, at most
 # _TRASH_MAX_WAIT seconds for a later server second, and checks everything
 # again at most _TRASH_ATTEMPTS times.
+# What a person can do about a trash bin the connector cannot read. Names no
+# file: the entry at fault may be someone else's page in a shared collective.
+_TRASH_UNREADABLE_HELP = (
+    "If this repeats, look in Deleted files in the Nextcloud Files app: two "
+    "entries with the same name and the same deletion time cause it, and "
+    "restoring one of them or deleting it from the trash bin clears it"
+)
 _TRASH_LOCK_WAIT = 30.0
 _TRASH_MAX_WAIT = 2
 _TRASH_ATTEMPTS = 3
@@ -4166,7 +4177,8 @@ class WebDAVClient(BaseNextcloudClient):
         # A file name cannot be empty or hold a "/": the id is the file name
         # plus ".d<time>" and names exactly one entry of the bin.
         if (
-            not location
+            filename is None
+            or location is None
             or not _NC_TRASH_TIME.fullmatch(deleted)
             or (size is not None and not _NC_SIZE.fullmatch(_dav_text(size) or ""))
         ):
@@ -4174,14 +4186,22 @@ class WebDAVClient(BaseNextcloudClient):
                 "the trash listing sends a value that is not plain or not of the "
                 "form Nextcloud writes"
             )
+        # Collectives sends an empty location for a page whose row it cannot
+        # find: its name was shortened past 250 bytes, or the row is gone
+        # (PageTrashBackend::getTrashForFolders, measured on 34.0.4). Any
+        # member of a shared collective can leave one in every member's bin.
+        # Kept as "location not known": its id must still be Nextcloud's
+        # name for it, and it still counts for same-name seconds and for
+        # entries that change, but it never stands for a deleted path. The
+        # own-files trash never sends it empty: without its row it falls
+        # back to the bare name (LegacyTrashBackend::mapTrashItem).
         if (
-            location.rsplit("/", 1)[-1] != filename
-            or _nc_trash_filename(filename, int(deleted)) != entry_id
-        ):
+            location != "" and location.rsplit("/", 1)[-1] != filename
+        ) or _nc_trash_filename(filename, int(deleted)) != entry_id:
             raise DavDescriptionError(
                 "the trash listing has an entry that does not agree with itself"
             )
-        return _TrashRow(filename, location, int(deleted))
+        return _TrashRow(filename, location or None, int(deleted))
 
     async def _collective_root(self, path: str) -> str:
         """The folder of the collective that ``path`` (a cleaned path) is in.
@@ -4403,6 +4423,7 @@ class WebDAVClient(BaseNextcloudClient):
                 entry_id
                 for entry_id, row in after.entries.items()
                 if entry_id not in before.entries
+                and row.location is not None
                 and _trash_location_key(row.location) == expected_key
             ]
             # A new entry for this path, as it agrees with itself, has this
@@ -4521,7 +4542,7 @@ class WebDAVClient(BaseNextcloudClient):
             raise FileTrashUnavailableError(
                 f"this account's trash bin could not be read clearly before the "
                 f"delete ({_reason(e)}), so a new entry could not be recognised "
-                "afterwards"
+                f"afterwards. {_TRASH_UNREADABLE_HELP}"
             ) from e
 
         # Look again right before the DELETE. Only a look may say "nothing
