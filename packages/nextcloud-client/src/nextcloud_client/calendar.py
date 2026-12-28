@@ -73,10 +73,15 @@ class EventHasAttendeesError(ValueError):
 _ATTENDEE_LINE = re.compile(r"^(?:[\w-]+\.)?ATTENDEE[;:]", re.IGNORECASE | re.MULTILINE)
 
 
+def _has_attendees(raw_ical: str) -> bool:
+    """Whether any component of the stored event has an attendee."""
+    unfolded = re.sub(r"\r?\n[ \t]", "", raw_ical)
+    return bool(_ATTENDEE_LINE.search(unfolded))
+
+
 def _refuse_if_attendees(raw_ical: str, *, deleting: bool = False) -> None:
     """Raise :class:`EventHasAttendeesError` if any component has an attendee."""
-    unfolded = re.sub(r"\r?\n[ \t]", "", raw_ical)
-    if _ATTENDEE_LINE.search(unfolded):
+    if _has_attendees(raw_ical):
         what = "it is deleted" if deleting else "it changes"
         verb = "delete" if deleting else "change"
         raise EventHasAttendeesError(
@@ -1473,6 +1478,7 @@ class CalendarClient:
             "href": str(event.url),
             "etag": new_etag,
             "status_code": 200,
+            "has_attendees": _has_attendees(stored),
         }
 
     @staticmethod
@@ -1692,7 +1698,7 @@ class CalendarClient:
         return int(match.group(1)) if match else None
 
     async def delete_event_to_trash(
-        self, calendar_name: str, event_uid: str
+        self, calendar_name: str, event_uid: str, *, allow_attendees: bool = False
     ) -> dict[str, Any]:
         """Delete a whole event so that it lands in the calendar trash bin.
 
@@ -1700,7 +1706,8 @@ class CalendarClient:
         anything is deleted, when:
 
         * the event has attendees anywhere (series, override or alarm):
-          Nextcloud mails each of them a cancellation;
+          Nextcloud mails each of them a cancellation. ``allow_attendees`` lets
+          it through; the result's ``has_attendees`` then says it had any;
         * the trash bin would not keep it for at least a day
           (:data:`MIN_TRASHBIN_RETENTION_SECONDS`).
 
@@ -1724,7 +1731,9 @@ class CalendarClient:
         except caldav_error.NotFoundError:
             return {"success": True, "status_code": 404}
         await _maybe_await(event.load(only_if_unloaded=True))
-        _refuse_if_attendees(str(event.data or ""), deleting=True)
+        stored = str(event.data or "")
+        if not allow_attendees:
+            _refuse_if_attendees(stored, deleting=True)
 
         retention = await self.trashbin_retention_seconds()
         if retention is None or retention < MIN_TRASHBIN_RETENTION_SECONDS:
@@ -1759,6 +1768,7 @@ class CalendarClient:
             "success": True,
             "status_code": response.status,
             "retention_seconds": retention,
+            "has_attendees": _has_attendees(stored),
         }
 
     async def _rewrite_event(
@@ -1807,9 +1817,13 @@ class CalendarClient:
             DavPreconditionFailed: If the event changed since ``etag`` was read.
         """
 
+        had_attendees = False
+
         async def rewrite(raw: str) -> str:
+            nonlocal had_attendees
             if refuse_attendees:
                 _refuse_if_attendees(raw)
+            had_attendees = _has_attendees(raw)
             needs_organizer = bool(event_data.get("attendees")) or (
                 "ATTENDEE" in raw and "ORGANIZER" not in raw
             )
@@ -1818,7 +1832,12 @@ class CalendarClient:
 
         result = await self._rewrite_event(calendar_name, event_uid, etag, rewrite)
         logger.debug("Updated occurrence %s of event %s", recurrence_id, event_uid)
-        return {**result, "recurrence_id": recurrence_id, "status_code": 200}
+        return {
+            **result,
+            "recurrence_id": recurrence_id,
+            "status_code": 200,
+            "has_attendees": had_attendees,
+        }
 
     async def delete_event_occurrence(
         self,

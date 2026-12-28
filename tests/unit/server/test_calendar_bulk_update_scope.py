@@ -35,4 +35,5 @@ async def test_bulk_update_forwards_calendar_name_as_filter(mocker):
         {"calendar_name": "personal"},
         {"title": "Renamed"},
         apply_to_series=False,
+        refuse_attendees=False,
     )

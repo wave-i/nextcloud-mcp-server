@@ -466,6 +466,36 @@ def _write_conflict_result(
     return None
 
 
+class FileTrashUnavailableError(ValueError):
+    """Deleting this path would not, or might not, land it in a trash bin."""
+
+
+class MoveRefusedError(ValueError):
+    """A move could take a file away from someone, or replace one."""
+
+
+def _clean_dav_path(path: str) -> str:
+    """One spelling per path: no '..', no '.', no empty segments, no edge slashes.
+
+    The guarded move checks and moves the same cleaned path, so double slashes,
+    './' segments or a trailing slash cannot make the check look at something
+    other than what is moved.
+    """
+    _reject_path_traversal(path)
+    return "/".join(part for part in path.split("/") if part not in ("", "."))
+
+
+# Where a WebDAV DELETE lands, by the target's nc:mount-type (verified on
+# Nextcloud 34 with files_trashbin and Collectives 4.7):
+#   ""           the user's own file: their files trash bin
+#   "shared"     inside a folder someone shared: the owner's trash bin, plus a
+#                copy in the deleter's that only the owner's entry can restore
+#   "collective" a Collectives page: the collective's page trash
+# Anything else -- external storage, federated shares, group folders -- is
+# refused: their trash depends on settings the client cannot read.
+_TRASHABLE_MOUNT_TYPES = frozenset({"", "shared", "collective"})
+
+
 class WebDAVClient(BaseNextcloudClient):
     """Client for Nextcloud WebDAV operations."""
 
@@ -3150,6 +3180,247 @@ class WebDAVClient(BaseNextcloudClient):
             entry["href"] = href
             items.append(entry)
         return items
+
+    _TRASH_CHECK_PROPS = (
+        ("owner_id", "{http://owncloud.org/ns}owner-id"),
+        ("mount_type", "{http://nextcloud.org/ns}mount-type"),
+        ("permissions", "{http://owncloud.org/ns}permissions"),
+        ("is_mount_root", "{http://nextcloud.org/ns}is-mount-root"),
+    )
+
+    async def _mount_props(self, path: str) -> Dict[str, Any] | None:
+        """Owner, mount type, permissions and mount-root flag; None on 404."""
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" '
+            'xmlns:nc="http://nextcloud.org/ns"><d:prop>'
+            "<oc:owner-id /><nc:mount-type /><oc:permissions />"
+            "<nc:is-mount-root /></d:prop></d:propfind>"
+        )
+        try:
+            response = await self._make_request(
+                "PROPFIND",
+                self._webdav_path(path),
+                content=body,
+                headers={"Depth": "0", "Content-Type": "application/xml"},
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code == 404:
+                return None
+            raise
+        elem = ET.fromstring(response.content).find(".//{DAV:}response")
+        if elem is None:
+            raise ValueError(f"the server did not describe {path!r}")
+        info = self._read_props(elem, self._TRASH_CHECK_PROPS)
+        return {
+            "owner": info.get("owner_id") or "",
+            "mount_type": info.get("mount_type") or "",
+            "permissions": info.get("permissions") or "",
+            "mount_root": (info.get("is_mount_root") or "").lower() == "true",
+        }
+
+    async def guarded_move(
+        self, source_path: str, destination_path: str
+    ) -> Dict[str, Any]:
+        """Move only where nobody loses the file and nothing is replaced.
+
+        Refuses with :class:`MoveRefusedError`, before anything changes, when:
+
+        * either path is empty, or the source does not exist or cannot be read;
+        * the source is the root of a share or a collective;
+        * the source or the destination folder is in a collective;
+        * either side is on external, federated or group-folder storage;
+        * something already exists at the destination (also checked by the
+          server: the MOVE carries ``Overwrite: F``);
+        * the source is inside a folder someone shared, and the destination is
+          in this account's own files, or in a folder another person shared.
+
+        Allowed: renaming in place, moving within one share or between folders
+        shared by the same owner, own files into a share, own to own.
+        """
+        await self._ensure_principal_id()
+        source = _clean_dav_path(source_path)
+        destination = _clean_dav_path(destination_path)
+        if not source or not destination:
+            raise MoveRefusedError("an empty path names the whole home folder.")
+        parent = destination.rpartition("/")[0]
+
+        async def props(path: str, what: str) -> Dict[str, Any]:
+            try:
+                found = await self._mount_props(path)
+            except (HTTPStatusError, ValueError) as e:
+                raise MoveRefusedError(f"the {what} {path!r} cannot be read.") from e
+            if found is None:
+                raise MoveRefusedError(f"the {what} {path!r} does not exist.")
+            return found
+
+        def plain(found: Dict[str, Any]) -> bool:
+            return (
+                found["mount_type"] in ("", "shared")
+                and "M" not in found["permissions"]
+            )
+
+        src = await props(source, "source")
+        if src["mount_root"]:
+            raise MoveRefusedError(
+                f"{source!r} is the root of a share or a collective, not a file in it."
+            )
+        if src["mount_type"] == "collective":
+            raise MoveRefusedError(
+                f"{source!r} is in a collective: moving it out takes the page away "
+                "from the other members. Use the Collectives tools."
+            )
+        if not plain(src):
+            raise MoveRefusedError(
+                f"{source!r} is on external, federated or group-folder storage."
+            )
+        try:
+            existing = await self._mount_props(destination)
+        except (HTTPStatusError, ValueError) as e:
+            raise MoveRefusedError(
+                f"the destination {destination!r} cannot be read."
+            ) from e
+        if existing is not None:
+            raise MoveRefusedError(
+                f"something already exists at {destination!r}. Choose a free "
+                "destination."
+            )
+        dst = await props(parent, "destination folder")
+        if dst["mount_type"] == "collective":
+            raise MoveRefusedError(
+                f"{destination!r} would be in a collective. Use the Collectives tools."
+            )
+        if not plain(dst):
+            raise MoveRefusedError(
+                f"{destination!r} would be on external, federated or group-folder "
+                "storage."
+            )
+        if src["mount_type"] == "shared":
+            owner = src["owner"]
+            if dst["mount_type"] != "shared":
+                raise MoveRefusedError(
+                    f"{source!r} belongs to {owner} and {destination!r} is in this "
+                    f"account's own files: {owner} and everyone in the share would "
+                    "lose it, with nothing in a trash bin."
+                )
+            if dst["owner"] != owner:
+                raise MoveRefusedError(
+                    f"{source!r} belongs to {owner} and the destination folder to "
+                    f"{dst['owner']}: {owner} would lose it, with nothing in a "
+                    "trash bin."
+                )
+
+        result = await self._transfer_resource("MOVE", source, destination, False)
+        if result.get("status_code") == 412:
+            raise MoveRefusedError(
+                f"something already exists at {destination!r}. Choose a free "
+                "destination."
+            )
+        return {**result, "source_path": source, "destination_path": destination}
+
+    async def _trashbin_available(self) -> bool:
+        """Whether this user has a files trash bin (the app is on for them)."""
+        try:
+            await self._make_request(
+                "PROPFIND",
+                f"{self._trashbin_base()}/trash",
+                headers={"Depth": "0"},
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code in (403, 404, 405, 501):
+                return False
+            raise
+        return True
+
+    async def move_to_trash(
+        self, path: str, *, allow_collective: bool = True
+    ) -> Dict[str, Any]:
+        """Delete ``path`` only where Nextcloud puts it into a trash bin.
+
+        Refuses with :class:`FileTrashUnavailableError`, before anything is
+        deleted, when the user has no trash bin, the path is the root of a share
+        or a collective (a DELETE there only removes it from the user's files),
+        it sits on storage whose trash the client cannot check (external,
+        federated, group folders), the user may not delete it, or it is a
+        Collectives page and ``allow_collective`` is False.
+
+        Nextcloud can still delete permanently in cases no client can see in
+        advance (an admin-set ``trashbin_size`` smaller than the file, a failed
+        trash database write, an encryption error). So the trash is checked
+        again afterwards, and the result says what was found there.
+
+        Returns a dict with ``status_code`` (404: nothing there), ``where``
+        (``own`` | ``owner`` | ``collective``), ``owner``, and the ids of new
+        entries in this user's trash (``entry_ids``).
+        """
+        await self._ensure_principal_id()
+        webdav_path = self._webdav_path(path)
+        try:
+            found = await self._mount_props(path)
+        except ValueError as e:
+            raise FileTrashUnavailableError(
+                f"the server did not describe {path!r}, so it is unclear where "
+                "a delete would put it"
+            ) from e
+        if found is None:
+            return {"status_code": 404}
+        mount_type = found["mount_type"]
+        permissions = found["permissions"]
+        owner = found["owner"]
+
+        if not await self._trashbin_available():
+            raise FileTrashUnavailableError(
+                "this account has no files trash bin, so the delete would be permanent"
+            )
+        if found["mount_root"]:
+            raise FileTrashUnavailableError(
+                f"{path!r} is the root of a share or a collective: deleting it "
+                "only removes it from this account's files and puts nothing in "
+                "a trash bin"
+            )
+        if mount_type not in _TRASHABLE_MOUNT_TYPES or (
+            "M" in permissions and mount_type != "collective"
+        ):
+            raise FileTrashUnavailableError(
+                f"{path!r} is on storage of type {mount_type or 'mounted'!r}, "
+                "whose trash bin cannot be checked from here"
+            )
+        if mount_type == "collective" and not allow_collective:
+            raise FileTrashUnavailableError(
+                f"{path!r} is a page in a collective, and pages have their own "
+                "trash. Use the Collectives tools"
+            )
+        if "D" not in permissions:
+            raise FileTrashUnavailableError(f"this account may not delete {path!r}")
+
+        before = {entry["id"] for entry in await self.list_trash()}
+        # Never sends X-NC-Skip-Trashbin.
+        delete = await self._make_request("DELETE", webdav_path)
+        new_entries = [
+            entry
+            for entry in await self.list_trash()
+            if entry["id"] not in before
+            and entry.get("trashbin_filename") == path.rstrip("/").split("/")[-1]
+        ]
+        if mount_type == "collective":
+            where = "collective"
+        elif (
+            mount_type == "shared" and owner and owner != self._principal_or_username()
+        ):
+            where = "owner"
+        else:
+            where = "own"
+        if where == "own" and not new_entries:
+            logger.error(
+                "Moved %r to the trash, but it is not in the trash bin afterwards",
+                path,
+            )
+        return {
+            "status_code": delete.status_code,
+            "where": where,
+            "owner": owner or None,
+            "entry_ids": [entry["id"] for entry in new_entries],
+        }
 
     async def restore_from_trash(self, entry_id: str) -> Dict[str, Any]:
         """Restore a trashed entry to the location it was deleted from."""

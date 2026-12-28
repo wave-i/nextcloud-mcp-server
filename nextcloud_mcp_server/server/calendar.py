@@ -16,6 +16,9 @@ from nextcloud_client.dav_errors import DavPreconditionFailed
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.destructive_tools import (
+    ATTENDEE_CANCEL_NOTICE,
+    ATTENDEE_MAIL_NOTICE,
+    attendee_event_changes_allowed,
     attendee_update_refusal,
     calendar_delete_refusal,
     destructive_tools_disabled,
@@ -478,6 +481,10 @@ def configure_calendar_tools(mcp: MCPServer):
         update applies to the whole series. The recurrence parameters
         (``recurring``, ``recurrence_rule``, ``recurrence_end_date``) describe the
         series and are rejected together with ``recurrence_id``.
+
+        If the event has guests (attendees), Nextcloud emails each of them about
+        the change, and the result then carries a ``notice`` saying so. Tell the user
+        before changing such an event.
         """
         client = await get_client(ctx)
 
@@ -524,13 +531,17 @@ def configure_calendar_tools(mcp: MCPServer):
         if reminders is not None:
             event_data["reminders"] = _reminders_to_dicts(reminders)
 
-        # With the switch on, an event that already has attendees is left alone:
-        # Nextcloud mails them on any change, not only when one is added.
-        refuse_attendees = destructive_tools_disabled()
+        # With the switch on, an event that already has attendees is left alone
+        # (Nextcloud mails them on any change, not only when one is added),
+        # unless MCP_ALLOW_ATTENDEE_EVENT_CHANGES opts in. Adding attendees
+        # stays refused either way (blocked_call_reason).
+        refuse_attendees = (
+            destructive_tools_disabled() and not attendee_event_changes_allowed()
+        )
         try:
             if recurrence_id:
                 try:
-                    return await client.calendar.update_event_occurrence(
+                    result = await client.calendar.update_event_occurrence(
                         calendar_name,
                         event_uid,
                         recurrence_id,
@@ -542,15 +553,19 @@ def configure_calendar_tools(mcp: MCPServer):
                     raise
                 except ValueError as e:
                     raise ToolError(str(e)) from e
-            return await client.calendar.update_event(
-                calendar_name,
-                event_uid,
-                event_data,
-                etag,
-                refuse_attendees=refuse_attendees,
-            )
+            else:
+                result = await client.calendar.update_event(
+                    calendar_name,
+                    event_uid,
+                    event_data,
+                    etag,
+                    refuse_attendees=refuse_attendees,
+                )
         except EventHasAttendeesError as e:
             raise attendee_update_refusal(str(e)) from e
+        if result.get("has_attendees"):
+            result = {**result, "notice": ATTENDEE_MAIL_NOTICE}
+        return result
 
     @mcp.tool(
         title="Delete Calendar Event",
@@ -585,8 +600,13 @@ def configure_calendar_tools(mcp: MCPServer):
 
         On a server that keeps permanent deletes a human action, this tool may
         still be offered for whole events only: the event goes into the calendar
-        trash bin, where the user can restore it. An event with attendees, or a
-        single date of a series, is refused there.
+        trash bin, where the user can restore it. A single date of a series is
+        refused there, and so is an event with attendees unless the server
+        allows changing those.
+
+        If the event has guests (attendees), Nextcloud emails each of them a
+        cancellation, and restoring the event does not take that back. Tell the
+        user before deleting such an event.
         """
         client = await get_client(ctx)
         if destructive_tools_disabled():
@@ -599,7 +619,9 @@ def configure_calendar_tools(mcp: MCPServer):
                 )
             try:
                 trashed = await client.calendar.delete_event_to_trash(
-                    calendar_name, event_uid
+                    calendar_name,
+                    event_uid,
+                    allow_attendees=attendee_event_changes_allowed(),
                 )
             except (EventHasAttendeesError, CalendarTrashbinUnavailableError) as e:
                 raise calendar_delete_refusal(str(e)) from e
@@ -610,6 +632,11 @@ def configure_calendar_tools(mcp: MCPServer):
                 message=(
                     "Moved to the calendar trash bin (the owner's, for a shared "
                     f"calendar); it can be restored there for {days} days."
+                    + (
+                        f" {ATTENDEE_CANCEL_NOTICE}"
+                        if trashed.get("has_attendees")
+                        else ""
+                    )
                     if trashed.get("status_code") != 404
                     else "No such event; nothing was deleted."
                 ),

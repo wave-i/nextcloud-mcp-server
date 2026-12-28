@@ -453,6 +453,28 @@ class RestoreFromTrashResponse(BaseResponse):
     entry_id: str = Field(description="Trashbin entry id that was restored")
 
 
+class MoveToTrashResponse(BaseResponse):
+    """Outcome of moving a file or folder into a trash bin."""
+
+    path: str = Field(description="The path that was moved to the trash")
+    status_code: Optional[int] = Field(
+        None, description="HTTP status of the delete (404: nothing was there)"
+    )
+    where: Optional[Literal["own", "owner", "collective"]] = Field(
+        None,
+        description=(
+            "Whose trash it landed in: own (this account's), owner (the owner "
+            "of the shared folder), collective (the collective's page trash)"
+        ),
+    )
+    owner: Optional[str] = Field(None, description="Owner of the file")
+    entry_ids: list[str] = Field(
+        default_factory=list,
+        description="New entries in this account's trash (nc_webdav_list_trash)",
+    )
+    message: str = Field(description="What happened and who can restore it")
+
+
 class FileVersion(BaseModel):
     """One stored version of a file."""
 

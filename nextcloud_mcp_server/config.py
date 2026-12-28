@@ -172,6 +172,10 @@ _DEFAULTS: dict[str, Any] = {
     # With the switch on, keep nc_calendar_delete_event for whole events
     # without attendees, deleted into the calendar trash bin.
     "mcp_allow_calendar_event_delete": False,
+    # With the switch on, keep nc_webdav_move_to_trash (deletes into a trash
+    # bin only) and allow changing/deleting events that already have attendees.
+    "mcp_allow_file_trash": False,
+    "mcp_allow_attendee_event_changes": False,
     "enable_semantic_search": False,
     "enable_background_operations": False,
     "vector_sync_enabled": False,

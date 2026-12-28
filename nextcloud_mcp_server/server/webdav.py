@@ -17,6 +17,8 @@ from nextcloud_client.comments import (
     measured_length,
 )
 from nextcloud_client.webdav import (
+    FileTrashUnavailableError,
+    MoveRefusedError,
     OversizeDownload,
     VersionLabelRejected,
     like_predicate,
@@ -29,6 +31,10 @@ from nextcloud_mcp_server.astrolabe_links import astrolabe_browser_base
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.config import cfg_bool, get_settings
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.destructive_tools import (
+    destructive_tools_disabled,
+    move_refusal,
+)
 from nextcloud_mcp_server.features import documents_installed
 from nextcloud_mcp_server.links import file_url, with_links
 from nextcloud_mcp_server.models import (
@@ -56,6 +62,7 @@ from nextcloud_mcp_server.models.webdav import (
     ListTagsResponse,
     ListTrashResponse,
     ListVersionsResponse,
+    MoveToTrashResponse,
     ParseStatus,
     ReadVersionResponse,
     RestoreFromTrashResponse,
@@ -1663,6 +1670,87 @@ def configure_webdav_tools(mcp: MCPServer):
         return await client.webdav.delete_resource(path)
 
     @mcp.tool(
+        title="Move File or Folder to Trash",
+        annotations=ToolAnnotations(
+            # Destructive by annotation, so clients ask first and the operator
+            # switch hides it unless MCP_ALLOW_FILE_TRASH opts in; it only ever
+            # deletes into a trash bin.
+            destructive_hint=True,
+            idempotent_hint=True,  # A second call finds nothing (404)
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("files.write")
+    @instrument_tool
+    async def nc_webdav_move_to_trash(path: str, ctx: Context) -> MoveToTrashResponse:
+        """Move a file or folder into Nextcloud's trash bin, never deleting it for good.
+
+        Refused, with nothing changed, where Nextcloud would not keep it in a
+        trash bin: no trash bin for this account, the root of a share or a
+        collective (that only removes it from this account), external or
+        federated storage, group folders, or no permission to delete.
+
+        Where it lands:
+        * your own file: your trash. Restore it with nc_webdav_restore_from_trash.
+        * inside a folder someone shared with you: the owner's trash. Only the
+          owner can restore it (in Nextcloud, Deleted files). The copy in your
+          own trash cannot be restored by you.
+        * a Collectives page file: the collective's page trash. On a server
+          that keeps deletes a human action, pages are refused here: use the
+          Collectives tools.
+
+        Args:
+            path: Full path of the file or folder
+        """
+        client = await get_client(ctx)
+        policy = await _access_policy(client)
+        policy.check(path)
+        policy.check_contents(path)
+        try:
+            result = await client.webdav.move_to_trash(
+                path, allow_collective=not destructive_tools_disabled()
+            )
+        except FileTrashUnavailableError as e:
+            raise ToolError(
+                f"Refused: {e}. Nothing was deleted. Ask the user to delete it in "
+                "Nextcloud if it should go."
+            ) from e
+        status = result.get("status_code")
+        where = result.get("where")
+        owner = result.get("owner")
+        found = bool(result.get("entry_ids"))
+        if status == 404:
+            message = "No such file or folder; nothing was deleted."
+        elif where == "owner":
+            message = (
+                f"Moved to the trash bin of its owner, {owner}. Only {owner} can "
+                "restore it, in Nextcloud under Deleted files."
+            )
+        elif where == "collective":
+            message = (
+                "Moved to the collective's page trash; it can be restored there "
+                "(collectives_restore_page or the Collectives app)."
+            )
+        elif found:
+            message = (
+                "Moved to your trash bin; restore it with nc_webdav_restore_from_trash."
+            )
+        else:
+            message = (
+                "Deleted, but it does not show in your trash bin afterwards: "
+                "Nextcloud may have deleted it permanently. Tell the user."
+            )
+        return MoveToTrashResponse(
+            success=status == 404 or where != "own" or found,
+            path=path,
+            status_code=status,
+            where=where,
+            owner=owner,
+            entry_ids=result.get("entry_ids") or [],
+            message=message,
+        )
+
+    @mcp.tool(
         title="Move or Rename File",
         annotations=ToolAnnotations(
             idempotent_hint=False,  # Moving changes source and dest
@@ -1703,6 +1791,17 @@ def configure_webdav_tools(mcp: MCPServer):
             exist, 412 when the destination exists and ``overwrite`` is
             False, 409 for a missing parent — with ``message`` explaining
             which. Other failures raise.
+
+        On a server that keeps deletes a human action, a move must not take a
+        file away from anyone or replace anything, so it is refused, with
+        nothing moved, when: the destination already exists (overwrite is
+        refused too), the source or destination is in a collective, the source
+        is the root of a share or a collective, a file from a folder someone
+        shared would move into this account's own files or into another
+        person's share, or either side is external, federated or group-folder
+        storage. Renaming in place, moving within a share or between folders
+        shared by the same person, own files into a share, and own to own are
+        fine.
         """
         client = await get_client(ctx)
 
@@ -1723,12 +1822,20 @@ def configure_webdav_tools(mcp: MCPServer):
         # An overwrite replaces the destination, deleting what is inside it.
         policy.check_contents(destination_path)
 
-        result = await client.webdav.move_resource(
-            source_path,
-            destination_path,
-            overwrite,
-            if_destination_match=if_destination_match,
-        )
+        if destructive_tools_disabled():
+            # Overwrite and if_destination_match are refused before this
+            # (blocked_call_reason); the guard re-checks everything else.
+            try:
+                result = await client.webdav.guarded_move(source_path, destination_path)
+            except MoveRefusedError as e:
+                raise move_refusal(str(e)) from e
+        else:
+            result = await client.webdav.move_resource(
+                source_path,
+                destination_path,
+                overwrite,
+                if_destination_match=if_destination_match,
+            )
         status_code = result.get("status_code")
         return MoveResourceResponse(
             success=status_code not in _WEBDAV_CONFLICT_STATUSES,

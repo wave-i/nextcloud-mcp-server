@@ -1995,6 +1995,78 @@ everything else stays refused. The variable has no effect while
 `MCP_DISABLE_DESTRUCTIVE_TOOLS` is off, and a value that is neither true nor
 false stops start-up.
 
+With `MCP_ALLOW_ATTENDEE_EVENT_CHANGES=true` as well (default off), the
+attendee refusal above is lifted, and the same goes for
+`nc_calendar_update_event`: events that already have guests may be changed,
+and deleted into the trash bin. Nextcloud emails every guest about the change
+or a cancellation, and restoring the event does not take a cancellation back.
+The tool descriptions say so, and the answer carries a notice when the event had
+guests. Adding guests (`attendees` on create or update),
+`nc_calendar_create_meeting` and bulk operations stay refused. Deleting still
+needs `MCP_ALLOW_CALENDAR_EVENT_DELETE`.
+
+### Moving files and folders into the trash bin
+
+```bash
+MCP_DISABLE_DESTRUCTIVE_TOOLS=true
+MCP_ALLOW_FILE_TRASH=true  # keep nc_webdav_move_to_trash, trash bin only
+```
+
+With both set, `nc_webdav_move_to_trash` stays listed;
+`nc_webdav_delete_resource` stays hidden. It never sends `X-NC-Skip-Trashbin` and
+never empties or deletes from a trash bin. Where a delete lands (verified on
+Nextcloud 34, Collectives 4.7):
+
+| Target | Lands in | Who can restore |
+|---|---|---|
+| the account's own file or folder | its own trash bin | the account (`nc_webdav_restore_from_trash`) |
+| inside a folder someone shared with it | the owner's trash bin, plus a copy in its own | the owner only; restoring the copy is refused (403) |
+| a Collectives page file | refused while the switch is on (pages have their own trash tool, `collectives_trash_page`) | — |
+
+It is refused, before anything is deleted, when the account has no files trash
+bin, the path is the root of a share or a collective (a DELETE there only
+removes it from the account's files), the storage is external, federated or a
+group folder (whose trash depends on settings the client cannot read), or the
+account may not delete it. Nextcloud can still delete permanently in cases no
+client can see beforehand: an admin-set `files_trashbin trashbin_size` smaller
+than the file, a failed trash database write, a server-side encryption error.
+So the trash bin is read again afterwards, and the answer says if the file is
+not there. Keep `trashbin_size` unset, and note that the default
+`trashbin_retention_obligation` (`auto`) may purge the trash bin early when
+space runs low.
+
+### Moving files with the switch on
+
+With `MCP_DISABLE_DESTRUCTIVE_TOOLS=true`, `nc_webdav_move_resource` (when it is
+not on `MCP_DISABLED_TOOLS`) must not take a file away from anyone or replace
+one. `overwrite=true` and `if_destination_match` are refused before Nextcloud is
+asked. Then, before anything changes, a move is refused when the source does not
+exist or cannot be read, the destination already exists (and the MOVE itself
+carries `Overwrite: F`), the source or destination folder is in a collective,
+the source is the root of a share or a collective, a file from a folder someone
+shared would go into the account's own files or into a folder another person
+shared, or either side is external, federated or group-folder storage. Allowed:
+renaming in place, moving within a share or between folders shared by the same
+person, own files into a share, own to own. Paths are checked and moved in one
+cleaned spelling (no `..`, `.` or empty segments), so double or trailing
+slashes do not change the outcome.
+
+`nc_webdav_copy_resource` keeps its rule from above: `overwrite=true` needs
+`if_destination_match`, which then replaces that exact version of the
+destination.
+
+### Email reminders with the switch on
+
+A call that adds an email reminder is refused before Nextcloud is asked:
+`reminder_email` true, or a `reminders` entry with action `EMAIL` (any letter
+case), on `nc_calendar_create_event`, `nc_calendar_update_event`,
+`nc_calendar_create_todo` and `nc_calendar_update_todo`. Nextcloud mails such
+reminders to the calendar owner and, depending on `dav
+sendEventRemindersToSharedUsers`, its sharees and the event's attendees. Pop-up
+reminders (`DISPLAY`, `AUDIO`) stay allowed, and so does removing reminders
+(`reminders=[]`). An update that names no reminder keeps the stored ones,
+including an existing email reminder.
+
 Two calendar tools combine several actions and carry no `destructive_hint`.
 With the switch on, `nc_calendar_bulk_operations` runs only
 `operation="update"` (`delete` removes events, `move` deletes and re-creates

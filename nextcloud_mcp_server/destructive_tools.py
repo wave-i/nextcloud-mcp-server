@@ -47,6 +47,7 @@ typo cannot silently re-enable deletes.
 from __future__ import annotations
 
 import functools
+import json
 import logging
 from typing import Any
 
@@ -59,10 +60,21 @@ logger = logging.getLogger(__name__)
 
 _KEY = "MCP_DISABLE_DESTRUCTIVE_TOOLS"
 _ALLOW_EVENT_DELETE_KEY = "MCP_ALLOW_CALENDAR_EVENT_DELETE"
+_ALLOW_FILE_TRASH_KEY = "MCP_ALLOW_FILE_TRASH"
+_ALLOW_ATTENDEE_EVENTS_KEY = "MCP_ALLOW_ATTENDEE_EVENT_CHANGES"
+_OPT_IN_KEYS = (
+    _ALLOW_EVENT_DELETE_KEY,
+    _ALLOW_FILE_TRASH_KEY,
+    _ALLOW_ATTENDEE_EVENTS_KEY,
+)
 
 # Destructive by annotation, but with the opt-in above they only ever move a
 # whole event into the calendar trash bin (see ``calendar_event_delete_allowed``).
 TRASH_DELETE_TOOLS = frozenset({"nc_calendar_delete_event"})
+
+# Destructive by annotation, but it only ever deletes into a trash bin and
+# refuses where it cannot tell that it would (see ``file_trash_allowed``).
+FILE_TRASH_TOOLS = frozenset({"nc_webdav_move_to_trash"})
 
 # Not destructive, but they act towards other people in the user's name.
 SENDING_TOOLS = frozenset(
@@ -134,9 +146,9 @@ def _read_switch() -> bool | None:
     return None
 
 
-def _read_allow_event_delete() -> bool | None:
+def _read_opt_in(key: str) -> bool | None:
     """True or False for a recognised value, None for anything else."""
-    value = cfg(_ALLOW_EVENT_DELETE_KEY, False)
+    value = cfg(key, False)
     if isinstance(value, bool):
         return value
     if value is None:
@@ -157,7 +169,21 @@ def calendar_event_delete_allowed() -> bool:
     An unrecognised value counts as no: unlike the switch itself, the safe
     reading of a typo here is the narrower one.
     """
-    return _read_allow_event_delete() is True
+    return _read_opt_in(_ALLOW_EVENT_DELETE_KEY) is True
+
+
+def file_trash_allowed() -> bool:
+    """Whether files and folders may be moved into a trash bin under the switch."""
+    return _read_opt_in(_ALLOW_FILE_TRASH_KEY) is True
+
+
+def attendee_event_changes_allowed() -> bool:
+    """Whether events that already have attendees may be changed or deleted.
+
+    Nextcloud mails the attendees on either. Adding attendees, bulk changes and
+    meetings stay refused; deleting still needs MCP_ALLOW_CALENDAR_EVENT_DELETE.
+    """
+    return _read_opt_in(_ALLOW_ATTENDEE_EVENTS_KEY) is True
 
 
 def check_destructive_switch() -> None:
@@ -167,11 +193,11 @@ def check_destructive_switch() -> None:
             f"{_KEY} has an unrecognised value; set it to true or false. "
             "The server does not start, so a typo cannot re-enable deletes."
         )
-    if _read_allow_event_delete() is None:
-        raise RuntimeError(
-            f"{_ALLOW_EVENT_DELETE_KEY} has an unrecognised value; set it to true "
-            "or false."
-        )
+    for key in _OPT_IN_KEYS:
+        if _read_opt_in(key) is None:
+            raise RuntimeError(
+                f"{key} has an unrecognised value; set it to true or false."
+            )
     if _read_switch():
         logger.info(
             "%s is on: permanent deletes, forced overwrites, sending, sharing, "
@@ -183,6 +209,17 @@ def check_destructive_switch() -> None:
                 "%s is on: whole calendar events without attendees may be "
                 "deleted into the calendar trash bin",
                 _ALLOW_EVENT_DELETE_KEY,
+            )
+        if file_trash_allowed():
+            logger.info(
+                "%s is on: files and folders may be moved into a trash bin",
+                _ALLOW_FILE_TRASH_KEY,
+            )
+        if attendee_event_changes_allowed():
+            logger.info(
+                "%s is on: events that have attendees may be changed and deleted; "
+                "Nextcloud mails the attendees",
+                _ALLOW_ATTENDEE_EVENTS_KEY,
             )
 
 
@@ -212,6 +249,8 @@ def _is_destructive(tool: Any) -> bool:
 
 
 def _trash_delete_exempt(name: str | None) -> bool:
+    if name in FILE_TRASH_TOOLS:
+        return file_trash_allowed()
     return name in TRASH_DELETE_TOOLS and calendar_event_delete_allowed()
 
 
@@ -260,6 +299,38 @@ def _is_wildcard_etag(value: Any) -> bool:
     if text[:2].upper() == "W/":
         text = text[2:]
     return text.strip().strip('"').strip() == "*"
+
+
+# Tools that take reminder_email and/or reminders (VALARM lists).
+REMINDER_TOOLS = frozenset(
+    {
+        "nc_calendar_create_event",
+        "nc_calendar_update_event",
+        "nc_calendar_create_todo",
+        "nc_calendar_update_todo",
+    }
+)
+
+
+def _sets_email_reminder(arguments: dict[str, Any]) -> bool:
+    """Whether a call adds an EMAIL alarm (reminder_email, or an EMAIL entry)."""
+    if _lax_true(arguments.get("reminder_email")):
+        return True
+    reminders = arguments.get("reminders")
+    if isinstance(reminders, str):
+        try:
+            reminders = json.loads(reminders)
+        except ValueError:
+            return "email" in reminders.lower()
+    if isinstance(reminders, dict):
+        reminders = [reminders]
+    if not isinstance(reminders, list):
+        return False
+    for entry in reminders:
+        action = entry.get("action") if isinstance(entry, dict) else entry
+        if isinstance(action, str) and action.strip().upper() == "EMAIL":
+            return True
+    return False
 
 
 def _lax_true(value: Any) -> bool:
@@ -323,6 +394,20 @@ def blocked_call_reason(name: str, arguments: dict[str, Any]) -> str | None:
             "junk=True can make the Mail app move the message to the junk "
             "mailbox, which the provider may purge. Ask the user to mark it "
             "as junk in Nextcloud."
+        )
+    if name in REMINDER_TOOLS and _sets_email_reminder(arguments):
+        return (
+            "an email reminder would be mailed by Nextcloud, to the calendar's "
+            "sharees and the event's attendees as well. Use a pop-up reminder "
+            "(action DISPLAY) instead."
+        )
+    if name == "nc_webdav_move_resource" and (
+        _lax_true(arguments.get("overwrite"))
+        or arguments.get("if_destination_match") not in (None, "")
+    ):
+        return (
+            "a move may not replace anything at the destination. Choose a free "
+            "destination. Nothing was moved."
         )
     if name in ("nc_webdav_move_resource", "nc_webdav_copy_resource"):
         if _lax_true(arguments.get("overwrite")) and arguments.get(
@@ -448,6 +533,23 @@ def calendar_delete_refusal(reason: str) -> ToolError:
     return ToolError(
         f"nc_calendar_delete_event: refused on this server because {_KEY} is "
         f"set: {reason}"
+    )
+
+
+ATTENDEE_MAIL_NOTICE = (
+    "This event has guests: Nextcloud emails each of them about this change."
+)
+ATTENDEE_CANCEL_NOTICE = (
+    "This event had guests: Nextcloud emails each of them a cancellation, and "
+    "restoring the event does not take that back."
+)
+
+
+def move_refusal(reason: str) -> ToolError:
+    """The error for a move that could take a file from someone or replace one."""
+    return ToolError(
+        f"nc_webdav_move_resource: refused on this server because {_KEY} is "
+        f"set: {reason} Nothing was moved."
     )
 
 
