@@ -469,9 +469,23 @@ class MoveToTrashResponse(BaseResponse):
         ),
     )
     owner: Optional[str] = Field(None, description="Owner of the file")
+    recovery: Optional[
+        Literal["confirmed", "none", "ambiguous", "unreadable", "unclear_delete"]
+    ] = Field(
+        None,
+        description=(
+            "confirmed: exactly one new entry in this account's trash has this "
+            "path as its original location. none: no such entry. ambiguous: "
+            "several. unreadable: the trash could not be read afterwards. "
+            "unclear_delete: the delete got an unclear answer or none"
+        ),
+    )
     entry_ids: list[str] = Field(
         default_factory=list,
-        description="New entries in this account's trash (nc_webdav_list_trash)",
+        description=(
+            "The one new entry for this path in this account's trash "
+            "(nc_webdav_list_trash); empty unless recovery is confirmed"
+        ),
     )
     message: str = Field(description="What happened and who can restore it")
 

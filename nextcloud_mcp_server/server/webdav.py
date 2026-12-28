@@ -1693,8 +1693,12 @@ def configure_webdav_tools(mcp: MCPServer):
 
         Nextcloud can still delete for good in cases no client sees
         beforehand (a size limit on the trash bin, a failed database write, an
-        encryption error). So the trash bin is read again afterwards: if no new
-        entry shows, success is False and the message says to tell the user.
+        encryption error). So the trash bin is read again afterwards. Success
+        is True only when exactly one new entry has this path as its original
+        location, and entry_ids then holds that one entry. Otherwise (no such
+        entry, several, the trash bin unreadable afterwards, an unclear answer
+        to the delete) success is False, entry_ids is empty, and the message
+        says to tell the user.
 
         Where it should land:
         * your own file: your trash. Restore it with nc_webdav_restore_from_trash.
@@ -1724,14 +1728,33 @@ def configure_webdav_tools(mcp: MCPServer):
         status = result.get("status_code")
         where = result.get("where")
         owner = result.get("owner")
-        found = bool(result.get("entry_ids"))
+        recovery = result.get("recovery")
+        confirmed = recovery == "confirmed"
+        gone_from = {
+            "owner": f"the folder {owner} shared",
+            "collective": "the collective",
+        }.get(where or "", "your files")
         if status == 404:
             message = "No such file or folder; nothing was deleted."
-        elif not found:
-            gone_from = {
-                "owner": f"the folder {owner} shared",
-                "collective": "the collective",
-            }.get(where or "", "your files")
+        elif recovery == "unclear_delete":
+            message = (
+                f"{result.get('detail')}, so it is unclear what was deleted from "
+                f"{gone_from} and whether it can be restored. Tell the user."
+            )
+        elif recovery == "unreadable":
+            message = (
+                f"It was deleted from {gone_from}, but your trash bin could not "
+                "be read afterwards, so it could not be confirmed that it can be "
+                "restored: Nextcloud may have deleted it permanently. Tell the "
+                "user."
+            )
+        elif recovery == "ambiguous":
+            message = (
+                f"It is gone from {gone_from}, but more than one new entry in "
+                "your trash bin has this path as its original location, so it "
+                "could not be confirmed which one restores it. Tell the user."
+            )
+        elif not confirmed:
             message = (
                 f"It is gone from {gone_from}, but no new entry shows in your "
                 "trash bin afterwards, so it could not be confirmed that it can "
@@ -1756,12 +1779,13 @@ def configure_webdav_tools(mcp: MCPServer):
                 "Moved to your trash bin; restore it with nc_webdav_restore_from_trash."
             )
         return MoveToTrashResponse(
-            success=status == 404 or found,
+            success=status == 404 or confirmed,
             path=path,
             status_code=status,
             where=where,
             owner=owner,
-            entry_ids=result.get("entry_ids") or [],
+            recovery=recovery,
+            entry_ids=(result.get("entry_ids") or []) if confirmed else [],
             message=message,
         )
 
@@ -1817,7 +1841,9 @@ def configure_webdav_tools(mcp: MCPServer):
         storage, or the server's description of either side is unclear.
         Renaming in place, moving within a share or between folders
         shared by the same person, own files into a share, and own to own are
-        fine.
+        fine, for files and folders alike. There, if Nextcloud's answer to the
+        move itself is unclear (not 201/204, an error, no answer), success is
+        False and the message says to check both paths and tell the user.
         """
         client = await get_client(ctx)
 
@@ -1854,7 +1880,8 @@ def configure_webdav_tools(mcp: MCPServer):
             )
         status_code = result.get("status_code")
         return MoveResourceResponse(
-            success=status_code not in _WEBDAV_CONFLICT_STATUSES,
+            success=status_code not in _WEBDAV_CONFLICT_STATUSES
+            and not result.get("unclear"),
             status_code=status_code,
             message=result.get("message"),
             source_path=source_path,

@@ -65,6 +65,16 @@ def _xml(
     responses: int = 1,
     ok_blocks: int = 1,
     twice: str | None = None,
+    second_href: bool = False,
+    second_status: str | None = None,
+    second_prop: str | None = None,
+    also_in: str | None = None,
+    status_line: str = "HTTP/1.1 200 OK",
+    response_part: str | None = None,
+    block_part: str | None = None,
+    root_part: str | None = None,
+    root_tag: str = "multistatus",
+    structured: str | None = None,
 ) -> bytes:
     """A multistatus answer, with one defect switched on by keyword."""
 
@@ -72,16 +82,25 @@ def _xml(
         return f"<{prefix}:{name}>{text}</{prefix}:{name}>"
 
     ok = "".join(
-        element(name, prefix, values[name])
+        element(
+            name,
+            prefix,
+            f"<{prefix}:x>{values[name]}</{prefix}:x>"
+            if name == structured
+            else values[name],
+        )
         for name, prefix in PROPS
         if name not in (absent, in_404)
     )
     if twice:
         prefix = dict(PROPS)[twice]
         ok += element(twice, prefix, values[twice])
+    extra_prop = f"<d:prop>{second_prop}</d:prop>" if second_prop else ""
+    extra_status = f"<d:status>{second_status}</d:status>" if second_status else ""
     blocks = (
-        f"<d:propstat><d:prop>{ok}</d:prop>"
-        "<d:status>HTTP/1.1 200 OK</d:status></d:propstat>"
+        f"<d:propstat><d:prop>{ok}</d:prop>{extra_prop}"
+        f"<d:status>{status_line}</d:status>{extra_status}{block_part or ''}"
+        "</d:propstat>"
     ) * ok_blocks
     if in_404:
         prefix = dict(PROPS)[in_404]
@@ -89,16 +108,25 @@ def _xml(
             f"<d:propstat><d:prop><{prefix}:{in_404}/></d:prop>"
             "<d:status>HTTP/1.1 404 Not Found</d:status></d:propstat>"
         )
-    one = f"<d:response><d:href>{href}</d:href>{blocks}</d:response>"
+    if also_in:
+        prefix = dict(PROPS)[also_in]
+        blocks += (
+            f"<d:propstat><d:prop><{prefix}:{also_in}/></d:prop>"
+            "<d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"
+        )
+    hrefs = f"<d:href>{href}</d:href>"
+    if second_href:
+        hrefs += f"<d:href>{BASE}elsewhere.txt</d:href>"
+    one = f"<d:response>{hrefs}{blocks}{response_part or ''}</d:response>"
     return (
-        f'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="{OC}" '
-        f'xmlns:nc="{NC}">{one * responses}</d:multistatus>'
+        f'<?xml version="1.0"?><d:{root_tag} xmlns:d="DAV:" xmlns:oc="{OC}" '
+        f'xmlns:nc="{NC}">{one * responses}{root_part or ""}</d:{root_tag}>'
     ).encode()
 
 
-def _response(url: str, content: bytes) -> httpx2.Response:
+def _response(url: str, content: bytes, status: int = 207) -> httpx2.Response:
     return httpx2.Response(
-        207, content=content, request=httpx2.Request("PROPFIND", "http://nc" + url)
+        status, content=content, request=httpx2.Request("PROPFIND", "http://nc" + url)
     )
 
 
@@ -132,14 +160,39 @@ DEFECTS: list[tuple[str, dict[str, Any]]] = [
     ("two-200-blocks", {"ok_blocks": 2}),
     ("owner-twice", {"twice": "owner-id"}),
     ("other-href", {"href": BASE + "elsewhere.txt"}),
+    # Round 71: the first href, status or prop must not win over a second one.
+    ("second-href", {"second_href": True}),
+    ("200-then-403-in-one-block", {"second_status": "HTTP/1.1 403 Forbidden"}),
+    (
+        "second-prop-other-owner",
+        {"second_prop": "<oc:owner-id>mallory</oc:owner-id>"},
+    ),
+    ("owner-also-in-a-403-block", {"also_in": "owner-id"}),
+    ("unreadable-status", {"status_line": "HTTP/1.1 2000 OK"}),
+    ("status-without-code", {"status_line": "OK"}),
+    (
+        "response-level-status",
+        {"response_part": "<d:status>HTTP/1.1 200 OK</d:status>"},
+    ),
+    ("unexpected-response-part", {"response_part": "<d:location/>"}),
+    ("unexpected-multistatus-part", {"root_part": "<d:propstat/>"}),
+    ("not-a-multistatus", {"root_tag": "prop"}),
+    ("unexpected-block-part", {"block_part": f"<d:href>{BASE}elsewhere.txt</d:href>"}),
+    ("structured-owner", {"structured": "owner-id"}),
+    ("structured-mount-type", {"structured": "mount-type"}),
+    ("not-207", {"http_status": 200}),
 ]
 
 
-def _not_found(url: str) -> httpx2.HTTPStatusError:
-    request = httpx2.Request("PROPFIND", "http://nc" + url)
+def _http_error(status: int, method: str, url: str = BASE) -> httpx2.HTTPStatusError:
+    request = httpx2.Request(method, "http://nc" + url)
     return httpx2.HTTPStatusError(
-        "404", request=request, response=httpx2.Response(404, request=request)
+        str(status), request=request, response=httpx2.Response(status, request=request)
     )
+
+
+def _not_found(url: str) -> httpx2.HTTPStatusError:
+    return _http_error(404, "PROPFIND", url)
 
 
 def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
@@ -147,12 +200,9 @@ def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
     client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "dot")
     client._ensure_principal_id = mocker.AsyncMock()
     client._transfer_resource = mocker.AsyncMock(return_value={"status_code": 201})
-    before = [{"id": "old.d1", "trashbin_filename": "old"}]
-    client.list_trash = mocker.AsyncMock(
-        side_effect=[
-            before,
-            before + [{"id": "a.txt.d2", "trashbin_filename": "a.txt"}],
-        ]
+    before = {"old.d1": "old"}
+    client._trash_snapshot = mocker.AsyncMock(
+        side_effect=[before, {**before, "a.txt.d2": "tim/a.txt"}]
     )
 
     async def request(method, url, **kwargs):
@@ -166,7 +216,8 @@ def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
                 raise _not_found(url)
             options = dict(defect or {}) if path == broken else {}
             href = options.pop("href", url)
-            return _response(url, _xml(href, TREE[path], **options))
+            status = options.pop("http_status", 207)
+            return _response(url, _xml(href, TREE[path], **options), status)
         return httpx2.Response(204, request=httpx2.Request(method, "http://nc" + url))
 
     client._make_request = mocker.AsyncMock(side_effect=request)
@@ -216,9 +267,11 @@ def test_unclear_answers_are_refused(label, defect):
     url = BASE + "x.txt"
     options = dict(defect)
     href = options.pop("href", url)
+    status = options.pop("http_status", 207)
+    response = _response(url, _xml(href, TIM, **options), status)
 
     with pytest.raises(DavDescriptionError):
-        WebDAVClient._parse_mount_props(_response(url, _xml(href, TIM, **options)))
+        WebDAVClient._parse_mount_props(response)
 
 
 @pytest.mark.parametrize(
@@ -278,11 +331,14 @@ async def test_unclear_side_refuses_the_move(mocker, side, label, defect):
     client._transfer_resource.assert_not_awaited()
 
 
-async def test_unclear_answer_about_the_destination_itself_refuses(mocker):
-    # The destination should be free (404); an unclear 207 must not pass.
+@pytest.mark.parametrize(("label", "defect"), DEFECTS, ids=[d[0] for d in DEFECTS])
+async def test_unclear_answer_about_the_destination_itself_refuses(
+    mocker, label, defect
+):
+    # The destination should be free (404); an unclear answer must not pass.
     TREE["tim2/a.txt"] = TIM
     try:
-        client = _client(mocker, broken="tim2/a.txt", defect={"responses": 2})
+        client = _client(mocker, broken="tim2/a.txt", defect=defect)
         with pytest.raises(MoveRefusedError, match="did not clearly describe"):
             await client.guarded_move("tim/a.txt", "tim2/a.txt")
     finally:
@@ -356,6 +412,68 @@ async def test_owner_checks_refuse_the_move(mocker, tree, source, destination, r
         await client.guarded_move(source, destination)
 
     client._transfer_resource.assert_not_awaited()
+
+
+FOLDER = {**_p("dot", ""), "permissions": "RGDNVCK"}
+TIM_FOLDER = {**_p("tim", "shared"), "permissions": "SRGDNVCK"}
+
+
+@pytest.mark.parametrize(
+    ("tree", "source", "destination"),
+    [
+        ({"own": FOLDER, "box": FOLDER}, "own", "box/own"),
+        ({"a/own": FOLDER, "": FOLDER}, "a/own/", "own"),
+        ({"tim/f": TIM_FOLDER, "tim/sub": TIM_FOLDER}, "tim/f", "tim/sub/f"),
+        ({"own": FOLDER, "tim": {**TIM_FOLDER, "mount_root": True}}, "own", "tim/own"),
+    ],
+    ids=["own-folder", "to-home-root", "within-a-share", "own-folder-into-a-share"],
+)
+async def test_folder_moves_are_allowed(mocker, tree, source, destination):
+    client = _described(mocker, tree)
+
+    result = await client.guarded_move(source, destination)
+
+    client._transfer_resource.assert_awaited_once()
+    assert "unclear" not in result
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        ({"status_code": 207}, 207),
+        ({"status_code": 200}, 200),
+        (
+            _http_error(500, "MOVE"),
+            500,
+        ),
+        (httpx2.ReadTimeout("slow"), None),
+    ],
+    ids=["207-multi-status", "200", "500", "no-answer"],
+)
+async def test_an_unclear_move_answer_is_not_a_success(mocker, answer, status):
+    client = _described(mocker, {"own": FOLDER, "box": FOLDER})
+    if isinstance(answer, Exception):
+        client._transfer_resource = mocker.AsyncMock(side_effect=answer)
+    else:
+        client._transfer_resource = mocker.AsyncMock(return_value=answer)
+
+    result = await client.guarded_move("own", "box/own")
+
+    assert result["unclear"] is True
+    assert result["status_code"] == status
+    assert "unclear what was moved" in result["message"]
+
+
+async def test_a_refused_move_is_not_unclear(mocker):
+    client = _described(mocker, {"own": FOLDER, "box": FOLDER})
+    client._transfer_resource = mocker.AsyncMock(
+        return_value={"status_code": 409, "message": "Parent directory missing"}
+    )
+
+    result = await client.guarded_move("own", "box/own")
+
+    assert "unclear" not in result
+    assert result["status_code"] == 409
 
 
 # --- the trash ----------------------------------------------------------------
@@ -441,8 +559,8 @@ async def test_shared_delete_with_a_new_entry_does_not_claim_the_owners_copy(
 
 async def test_shared_delete_without_a_new_entry_is_not_a_success(mocker, switch_on):
     client = _client(mocker)
-    before = [{"id": "old.d1", "trashbin_filename": "old"}]
-    client.list_trash = mocker.AsyncMock(side_effect=[before, before])
+    before = {"old.d1": "old"}
+    client._trash_snapshot = mocker.AsyncMock(side_effect=[before, before])
 
     answer = await _trash_via_tool(mocker, client, "tim/a.txt")
 
@@ -455,14 +573,15 @@ async def test_shared_delete_without_a_new_entry_is_not_a_success(mocker, switch
 
 async def test_collective_delete_without_a_new_entry_is_not_a_success(mocker):
     # Switch off: pages are allowed. No new entry -> not confirmed.
+    TREE["c"] = _values("dot", "collective", "RMGDNVCK", True)
     TREE["c/p.md"] = _values("dot", "collective", "RMGDNVW", False)
     try:
         client = _client(mocker)
-        before = [{"id": "old.d1", "trashbin_filename": "old"}]
-        client.list_trash = mocker.AsyncMock(side_effect=[before, before])
+        before = {"old.d1": "old"}
+        client._trash_snapshot = mocker.AsyncMock(side_effect=[before, before])
         answer = await _trash_via_tool(mocker, client, "c/p.md")
     finally:
-        del TREE["c/p.md"]
+        del TREE["c/p.md"], TREE["c"]
 
     assert answer["success"] is False
     assert "gone from the collective" in answer["message"]

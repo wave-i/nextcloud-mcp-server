@@ -10,6 +10,7 @@ the trash bin and says honestly where the file went and who can restore it.
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import unquote
 
 import httpx2
 import pytest
@@ -73,23 +74,28 @@ def _client(
     props: bytes | int,
     *,
     trash_available: bool = True,
-    after: list[dict[str, Any]] | None = None,
+    after: dict[str, str | None] | None = None,
 ) -> Any:
-    """A real WebDAVClient whose requests are recorded, not sent."""
+    """A real WebDAVClient whose requests are recorded, not sent.
+
+    The trash bin gains one entry for the deleted path (relative to the
+    collective ``.Collectives/c`` for a page), unless ``after`` says otherwise.
+    """
     client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "agent")
     client._ensure_principal_id = mocker.AsyncMock()
-    before = [{"id": "old.d1", "trashbin_filename": "old"}]
-    client.list_trash = mocker.AsyncMock(
-        side_effect=[
-            before,
-            before
-            + (
-                after
-                if after is not None
-                else [{"id": "x.txt.d2", "trashbin_filename": "x.txt"}]
-            ),
-        ]
-    )
+    before = {"old.d1": "old"}
+
+    async def snapshot():
+        deleted = [c.args[1] for c in _deletes(client)]
+        if not deleted:
+            return before
+        if after is not None:
+            return {**before, **after}
+        path = unquote(deleted[0].split("/files/agent/", 1)[1])
+        path = path.removeprefix(".Collectives/c/")
+        return {**before, path.rsplit("/", 1)[-1] + ".d2": path}
+
+    client._trash_snapshot = mocker.AsyncMock(side_effect=snapshot)
 
     async def request(method, url, **kwargs):
         if method == "PROPFIND" and "/trashbin/" in url:
@@ -99,10 +105,13 @@ def _client(
         if method == "PROPFIND":
             if isinstance(props, int):
                 raise _error(props)
+            body = props
+            if url.endswith("/.Collectives/c"):
+                body = _props(mount_type="collective", mount_root="true")
             # Like Nextcloud: one response whose href is the requested path.
             return httpx2.Response(
                 207,
-                content=props.replace(b"@HREF@", url.encode()),
+                content=body.replace(b"@HREF@", url.encode()),
                 request=httpx2.Request(method, "http://nc" + url),
             )
         return mocker.Mock(status_code=204, content=b"")
@@ -127,6 +136,7 @@ async def test_own_file_lands_in_own_trash(mocker):
     assert "X-NC-Skip-Trashbin" not in str(delete)
     assert result["where"] == "own"
     assert result["entry_ids"] == ["x.txt.d2"]
+    assert result["recovery"] == "confirmed"
 
 
 async def test_file_in_shared_folder_lands_in_owners_trash(mocker):
@@ -302,7 +312,7 @@ async def test_own_file_missing_from_trash_afterwards_is_reported(
     flags, tool_client, mocker
 ):
     flags(True, True)
-    tool_client(_client(mocker, _props(), after=[]))
+    tool_client(_client(mocker, _props(), after={}))
 
     result = await _server().call_tool(TOOL, {"path": "x.txt"})
 
@@ -342,7 +352,7 @@ async def test_collective_page_goes_to_its_trash_with_the_switch_off(
         _client(
             mocker,
             _props(mount_type="collective", permissions="RMGDNVW"),
-            after=[{"id": "x.md.d2", "trashbin_filename": "x.md"}],
+            after={"x.md.d2": "x.md"},
         )
     )
 

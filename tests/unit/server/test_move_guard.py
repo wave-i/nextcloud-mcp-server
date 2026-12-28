@@ -363,3 +363,29 @@ def test_email_reminder_is_refused(name, arguments):
 )
 def test_popup_reminders_and_removal_stay_allowed(arguments):
     assert blocked_call_reason("nc_calendar_update_event", arguments) is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "success"),
+    [
+        ({"status_code": 201}, True),
+        ({"status_code": 207, "unclear": True, "message": "unclear"}, False),
+        ({"status_code": None, "unclear": True, "message": "unclear"}, False),
+    ],
+    ids=["clear", "207", "no-answer"],
+)
+async def test_tool_reports_an_unclear_move_as_no_success(
+    switch, tool_client, mocker, answer, success
+):
+    switch(True)
+    client = mocker.MagicMock()
+    client.guarded_move = mocker.AsyncMock(return_value=answer)
+    tool_client(client)
+
+    result = await _server().call_tool(
+        "nc_webdav_move_resource",
+        {"source_path": "own", "destination_path": "box/own"},
+    )
+
+    structured = result[1] if isinstance(result, tuple) else result.structured_content
+    assert structured["success"] is success

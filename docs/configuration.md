@@ -2027,20 +2027,32 @@ It is refused, before anything is deleted, when the account has no files trash
 bin, the path is the root of a share or a collective (a DELETE there only
 removes it from the account's files), the storage is external, federated or a
 group folder (whose trash depends on settings the client cannot read), the
-account may not delete it, or the server's description of the path is unclear:
-not exactly one answer for exactly that path, a property missing from it, an
-empty owner, a file in the account's own files that belongs to someone else, or
-a shared file without another owner.
+account may not delete it, or an answer from the server is unclear: not
+exactly one answer for exactly that path, a property missing from it, an empty
+owner, a file in the account's own files that belongs to someone else, a shared
+file without another owner, or a trash listing that cannot be read strictly
+before the delete. "Unclear" also covers the shape of the answer: anything but a
+207 multistatus, a second href, a second status or property list in one block, a
+status line that is not `HTTP/x.y NNN`, a property listed twice (in one block, or
+in two blocks with different statuses), parts a WebDAV answer does not have.
 
 This does not promise that nothing is ever deleted for good. Nextcloud can still
 delete permanently in cases no client can see beforehand: an admin-set
 `files_trashbin trashbin_size` smaller than the file, a failed trash database
 write, a server-side encryption error. So the account's trash bin is read again
-afterwards. If no new entry shows there, the answer has `success: false` and
-tells the agent to tell the user. For a file in someone else's share, a new
-entry in the account's own trash bin is the only sign it can see: whether the
-owner's copy is there cannot be checked from the account, and the answer says
-so. Keep `trashbin_size` unset, and note that the default
+afterwards, and `success: true` needs exactly one new entry whose original
+location is the deleted path, as Nextcloud records it: the path in the
+account's files (also inside a received share, under the name and folder it is
+mounted at), compared without edge slashes and in Unicode NFC. Then
+`entry_ids` holds that one entry and `recovery` is `confirmed`. Otherwise the
+answer has `success: false`, no `entry_ids`, and tells the agent to tell the
+user: `none` (no such entry; an entry for another file does not count),
+`ambiguous` (several), `unreadable` (the trash bin could not be read afterwards:
+the file was deleted, recovery is not confirmed) or `unclear_delete` (the DELETE
+got an answer other than 200/204, an error, or none). For a file in someone
+else's share, a new entry in the account's own trash bin is the only sign it
+can see: whether the owner's copy is there cannot be checked from the account,
+and the answer says so. Keep `trashbin_size` unset, and note that the default
 `trashbin_retention_obligation` (`auto`) may purge the trash bin early when
 space runs low.
 
@@ -2058,12 +2070,15 @@ shared, or either side is external, federated or group-folder storage. It is
 also refused when the server's description of the source, the destination or
 its folder is unclear: not exactly one answer for exactly that path, a property
 missing from it (`owner-id`, `mount-type`, `permissions`, `is-mount-root`), an
-empty owner, or a path described as the account's own files that belongs to
-someone else. Allowed:
+empty owner, a path described as the account's own files that belongs to
+someone else, or an answer of unclear shape (as for the trash above). Allowed,
+for files and folders alike:
 renaming in place, moving within a share or between folders shared by the same
 person, own files into a share, own to own. Paths are checked and moved in one
 cleaned spelling (no `..`, `.` or empty segments), so double or trailing
-slashes do not change the outcome.
+slashes do not change the outcome. A MOVE answered with anything but 201/204
+(a 207 can mean part of a folder moved), an error or no answer has
+`success: false` and asks the agent to check both paths and tell the user.
 
 `nc_webdav_copy_resource` keeps its rule from above: `overwrite=true` needs
 `if_destination_match`, which then replaces that exact version of the
