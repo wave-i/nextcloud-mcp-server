@@ -443,6 +443,12 @@ def retry_on_429(func):
     A call whose ``content`` is not ``bytes`` or ``str`` (a streamed body) is
     sent once and never retried, because a retry could not resend the body.
 
+    ``send_once=True`` (keyword-only, consumed here) sends the request exactly
+    once, whatever comes back: no retry on a timeout, 5xx, 423 or 429, and no
+    log line from this wrapper. For a guarded change (the guarded MOVE and the
+    trash DELETE) whose first send may have landed: a resend could act on a
+    file that replaced it, and the caller has to report the outcome itself.
+
     The budgets are counted separately: a lock wait is not a rate-limit
     attempt, and spending one on the other would make either failure arrive
     early. Neither is spent by a 5xx or transport retry.
@@ -460,6 +466,8 @@ def retry_on_429(func):
         if idempotent is None:
             idempotent = method is not None and method.upper() in IDEMPOTENT_METHODS
         budget = kwargs.pop("retry_budget", None)
+        if kwargs.pop("send_once", False):
+            return await func(*args, **kwargs)
         if budget is None:
             app = getattr(args[0], "app_name", None) if args else None
             budget = ServerErrorRetryBudget(operation=operation, app=app)

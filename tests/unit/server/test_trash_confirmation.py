@@ -23,7 +23,11 @@ from xml.sax.saxutils import escape
 
 import httpx2
 import pytest
-from nextcloud_client.webdav import FileTrashUnavailableError, WebDAVClient
+from nextcloud_client.webdav import (
+    DavDescriptionError,
+    FileTrashUnavailableError,
+    WebDAVClient,
+)
 
 from nextcloud_mcp_server.config import _DEFAULTS, _reload_config, set_override
 from nextcloud_mcp_server.errors import NextcloudMCPServer
@@ -40,7 +44,8 @@ MISSING = "<d:status>HTTP/1.1 404 Not Found</d:status>"
 HOME = {"owner": "dot", "type": "", "perms": "RGDNVW", "root": "false"}
 SHARED = {"owner": "tim", "type": "shared", "perms": "SRGDNVW", "root": "false"}
 COLL = {"owner": "dot", "type": "collective", "perms": "RMGDNVW", "root": "false"}
-COLL_ROOT = {**COLL, "root": "true"}
+COLL_ROOT = {**COLL, "root": "true", "kind": "<d:collection/>"}
+DIR = {**HOME, "perms": "RGDNVCK", "kind": "<d:collection/>"}
 
 TREE: dict[str, dict[str, str]] = {
     "A/notes.txt": HOME,
@@ -48,10 +53,10 @@ TREE: dict[str, dict[str, str]] = {
     "share/A/notes.txt": SHARED,
     "Nest/Renamed share/x y.txt": SHARED,
     "sub dir/deep/file ä %.txt": HOME,
-    "folder x": HOME,
+    "folder x": DIR,
     "Grüße 100%.txt": HOME,
     ".Collectives/c": COLL_ROOT,
-    ".Collectives/c/Sub": COLL,
+    ".Collectives/c/Sub": {**COLL, "kind": "<d:collection/>"},
     ".Collectives/c/Sub/p.md": COLL,
 }
 
@@ -64,6 +69,9 @@ def _mount_xml(url: str, node: dict[str, str]) -> bytes:
         f"<nc:mount-type>{node['type']}</nc:mount-type>"
         f"<oc:permissions>{node['perms']}</oc:permissions>"
         f"<nc:is-mount-root>{node['root']}</nc:is-mount-root>"
+        f"<oc:fileid>{node.get('id', '42')}</oc:fileid>"
+        f"<d:getetag>{node.get('etag', '&quot;e1&quot;')}</d:getetag>"
+        f"<d:resourcetype>{node.get('kind', '')}</d:resourcetype>"
         f"</d:prop>{OK}</d:propstat></d:response></d:multistatus>"
     ).encode()
 
@@ -108,15 +116,22 @@ def listing(
 BEFORE = {"old.txt.d1": "old.txt"}
 
 
-def _client(mocker, listings: list[Any], delete: Any = 204) -> Any:
+def _client(
+    mocker,
+    listings: list[Any],
+    delete: Any = 204,
+    later: dict[str, dict[str, str] | None] | None = None,
+) -> Any:
     """A real WebDAVClient; PROPFINDs answered from TREE, trash from ``listings``.
 
     Each listing is bytes (a 207 body), an int (that status, empty body) or an
     exception to raise. ``delete`` is the DELETE status or an exception.
+    ``later`` replaces a path's node from its second look on (None: gone).
     """
     client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "dot")
     client._ensure_principal_id = mocker.AsyncMock()
     queue = list(listings)
+    looks: dict[str, int] = {}
 
     async def request(method, url, **kwargs):
         req = httpx2.Request(method, "http://nc" + url)
@@ -132,13 +147,15 @@ def _client(mocker, listings: list[Any], delete: Any = 204) -> Any:
             return httpx2.Response(207, content=item, request=req)
         if method == "PROPFIND":
             path = unquote(url[len(FILES) :]).rstrip("/")
-            if path not in TREE:
+            looks[path] = looks.get(path, 0) + 1
+            node = TREE.get(path)
+            if later and path in later and looks[path] > 1:
+                node = later[path]
+            if node is None:
                 raise httpx2.HTTPStatusError(
                     "404", request=req, response=httpx2.Response(404, request=req)
                 )
-            return httpx2.Response(
-                207, content=_mount_xml(url, TREE[path]), request=req
-            )
+            return httpx2.Response(207, content=_mount_xml(url, node), request=req)
         if method == "DELETE":
             if isinstance(delete, Exception):
                 raise delete
@@ -307,6 +324,25 @@ UNCLEAR_LISTINGS = [
             b"</d:response></d:multistatus>",
         ),
     ),
+    (
+        "bin-itself-without-a-block",
+        listing(
+            BEFORE,
+            selves=0,
+            extra=f"<d:response><d:href>{TRASH}/</d:href></d:response>",
+        ),
+    ),
+    (
+        "entry-on-another-server",
+        listing(BEFORE).replace(
+            f"<d:href>{TRASH}/old.txt.d1".encode(),
+            f"<d:href>http://other.example{TRASH}/old.txt.d1".encode(),
+        ),
+    ),
+    (
+        "element-inside-an-entry-href",
+        listing(BEFORE).replace(b"old.txt.d1</d:href>", b"old.txt.d1<d:x/></d:href>"),
+    ),
     ("not-xml", b"<d:multistatus"),
     ("empty-body", b""),
 ]
@@ -389,12 +425,162 @@ async def test_an_unclear_delete_answer_is_not_confirmed(mocker, delete, status)
     assert result["entry_ids"] == []
 
 
-async def test_a_404_on_the_delete_means_nothing_was_there(mocker):
+async def test_a_404_to_the_delete_itself_is_unclear(mocker):
+    # Only a look may say "nothing there"; after sending, a 404 is unclear.
     client = _client(mocker, [listing(BEFORE)], delete=_status_error(404, "DELETE"))
 
     result = await client.move_to_trash("A/notes.txt")
 
+    assert result["recovery"] == "unclear_delete"
+    assert result["status_code"] == 404
+    assert result["entry_ids"] == []
+
+
+async def test_gone_at_the_second_look_means_nothing_was_there(mocker):
+    client = _client(mocker, [listing(BEFORE)], later={"A/notes.txt": None})
+
+    result = await client.move_to_trash("A/notes.txt")
+
     assert result == {"status_code": 404}
+    assert _deletes(client) == []
+
+
+# --- the file deleted is the file looked at ---------------------------------
+
+
+@PLACES
+async def test_a_file_is_deleted_once_on_the_etag_of_the_look(mocker, path):
+    after = {**BEFORE, "notes.txt.d2": path}
+    client = _client(mocker, [listing(BEFORE), listing(after)])
+
+    await client.move_to_trash(path)
+
+    (delete,) = _deletes(client)
+    assert delete.kwargs["headers"] == {"If-Match": '"e1"'}
+    assert delete.kwargs["send_once"] is True
+
+
+async def test_a_folder_is_deleted_without_a_condition(mocker):
+    after = {**BEFORE, "folder x.d2": "folder x"}
+    client = _client(mocker, [listing(BEFORE), listing(after)])
+
+    await client.move_to_trash("folder x")
+
+    (delete,) = _deletes(client)
+    # Nextcloud 34 answers 412 to any If-Match on a folder.
+    assert delete.kwargs["headers"] == {}
+
+
+@PLACES
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("id", "43"),
+        ("etag", "&quot;e2&quot;"),
+        ("owner", "anna"),
+        ("type", "external"),
+        ("perms", "RGNVW"),
+        ("root", "true"),
+    ],
+)
+async def test_a_change_between_the_looks_refuses_the_delete(mocker, path, key, value):
+    later = {path: {**TREE[path], key: value}}
+    client = _client(mocker, [listing(BEFORE)], later=later)
+
+    with pytest.raises(FileTrashUnavailableError, match="changed while"):
+        await client.move_to_trash(path)
+
+    assert _deletes(client) == []
+
+
+async def test_a_folder_whose_contents_changed_is_still_deleted(mocker):
+    later = {"folder x": {**DIR, "etag": "&quot;e2&quot;"}}
+    after = {**BEFORE, "folder x.d2": "folder x"}
+    client = _client(mocker, [listing(BEFORE), listing(after)], later=later)
+
+    result = await client.move_to_trash("folder x")
+
+    assert result["recovery"] == "confirmed"
+
+
+@PLACES
+async def test_a_412_means_it_was_replaced_and_nothing_was_deleted(mocker, path):
+    client = _client(mocker, [listing(BEFORE)], delete=_status_error(412, "DELETE"))
+
+    with pytest.raises(FileTrashUnavailableError, match="changed after it was"):
+        await client.move_to_trash(path)
+
+    assert len(_deletes(client)) == 1
+
+
+@PLACES
+@pytest.mark.parametrize(
+    "failure",
+    [_status_error(500), httpx2.ReadTimeout("slow"), DavDescriptionError("unclear")],
+    ids=["500", "timeout", "unclear-description"],
+)
+async def test_a_failed_second_look_refuses_the_delete(mocker, path, failure):
+    client = _client(mocker, [listing(BEFORE)])
+    first = client._mount_props
+    looks: list[str] = []
+
+    async def props(target: str):
+        looks.append(target)
+        if looks.count(path) == 2:  # the look right before the DELETE
+            raise failure
+        return await first(target)
+
+    client._mount_props = mocker.AsyncMock(side_effect=props)
+
+    with pytest.raises(FileTrashUnavailableError, match="could not be read clearly"):
+        await client.move_to_trash(path)
+
+    assert _deletes(client) == []
+
+
+# --- whitespace is part of a name ---------------------------------------------
+
+SPACES = [" A/notes.txt", "A/notes.txt ", "\u00a0A/notes.txt", "A/ notes.txt"]
+
+
+@pytest.mark.parametrize("location", SPACES, ids=["lead", "trail", "nbsp", "inner"])
+async def test_a_location_with_other_spaces_does_not_confirm(mocker, location):
+    after = {**BEFORE, "notes.txt.d2": location}
+    client = _client(mocker, [listing(BEFORE), listing(after)])
+
+    result = await client.move_to_trash("A/notes.txt")
+
+    assert result["recovery"] == "none"
+    assert result["entry_ids"] == []
+
+
+@pytest.mark.parametrize("path", SPACES, ids=["lead", "trail", "nbsp", "inner"])
+async def test_a_spaced_path_is_not_confirmed_by_the_plain_one(mocker, path):
+    TREE[path] = HOME
+    try:
+        after = {**BEFORE, "notes.txt.d2": "A/notes.txt"}
+        client = _client(mocker, [listing(BEFORE), listing(after)])
+        result = await client.move_to_trash(path)
+    finally:
+        del TREE[path]
+
+    assert result["recovery"] == "none"
+
+
+@pytest.mark.parametrize("path", SPACES, ids=["lead", "trail", "nbsp", "inner"])
+async def test_both_spellings_together_each_confirm_only_their_own(mocker, path):
+    TREE[path] = HOME
+    try:
+        after = {**BEFORE, "plain.d2": "A/notes.txt", "spaced.d2": path}
+        plain = _client(mocker, [listing(BEFORE), listing(after)])
+        spaced = _client(mocker, [listing(BEFORE), listing(after)])
+        for_plain = await plain.move_to_trash("A/notes.txt")
+        for_spaced = await spaced.move_to_trash(path)
+    finally:
+        del TREE[path]
+
+    assert for_plain["entry_ids"] == ["plain.d2"]
+    assert for_spaced["entry_ids"] == ["spaced.d2"]
 
 
 async def test_an_empty_path_is_refused(mocker):

@@ -23,6 +23,7 @@ from nextcloud_client.webdav import (
     FileTrashUnavailableError,
     MoveRefusedError,
     WebDAVClient,
+    _strict_dav_answer,
 )
 
 from nextcloud_mcp_server.config import _DEFAULTS, _reload_config, set_override
@@ -38,21 +39,35 @@ PROPS = (
     ("mount-type", "nc"),
     ("permissions", "oc"),
     ("is-mount-root", "nc"),
+    ("fileid", "oc"),
+    ("getetag", "d"),
+    ("resourcetype", "d"),
 )
 NAMES = [name for name, _ in PROPS]
 BASE = "/remote.php/dav/files/dot/"
 
-# Nextcloud 34's answer for a file in the account's own files, as sent
-# (only the namespace declarations moved to the root element): mount-type is
-# present and empty.
+# Nextcloud 34's answer for a file in the account's own files, as sent (only
+# the user name changed to dot): mount-type is present and empty.
 REAL_HOME_FILE = (
     b'<?xml version="1.0"?>\n<d:multistatus xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" '
     b'xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">'
     b"<d:response><d:href>/remote.php/dav/files/dot/own%20file.txt</d:href>"
     b"<d:propstat><d:prop><oc:owner-id>dot</oc:owner-id><nc:mount-type></nc:mount-type>"
     b"<oc:permissions>RGDNVW</oc:permissions><nc:is-mount-root>false</nc:is-mount-root>"
-    b"</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-    b"</d:multistatus>"
+    b"<oc:fileid>3106</oc:fileid><d:getetag>&quot;2e86db2551c612b00099221868e6560e"
+    b"&quot;</d:getetag><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status>"
+    b"</d:propstat></d:response></d:multistatus>"
+)
+# The same for a folder shared with the account (user names changed).
+REAL_SHARE_ROOT = (
+    b'<?xml version="1.0"?>\n<d:multistatus xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns" '
+    b'xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">'
+    b"<d:response><d:href>/remote.php/dav/files/dot/S/</d:href><d:propstat><d:prop>"
+    b"<oc:owner-id>tim</oc:owner-id><nc:mount-type>shared</nc:mount-type>"
+    b"<oc:permissions>SRGDNVCK</oc:permissions><nc:is-mount-root>true</nc:is-mount-root>"
+    b"<oc:fileid>3050</oc:fileid><d:getetag>&quot;6b32378bbbe81&quot;</d:getetag>"
+    b"<d:resourcetype><d:collection/></d:resourcetype></d:prop>"
+    b"<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
 )
 
 
@@ -130,27 +145,40 @@ def _response(url: str, content: bytes, status: int = 207) -> httpx2.Response:
     )
 
 
-def _values(owner: str, mount_type: str, permissions: str, root: bool) -> dict:
+def _values(
+    owner: str,
+    mount_type: str,
+    permissions: str,
+    root: bool,
+    *,
+    folder: bool = False,
+    fileid: str = "7",
+) -> dict:
     return {
         "owner-id": owner,
         "mount-type": mount_type,
         "permissions": permissions,
         "is-mount-root": "true" if root else "false",
+        "fileid": fileid,
+        "getetag": "&quot;e1&quot;",
+        "resourcetype": "<d:collection/>" if folder else "",
     }
 
 
-OWN = _values("dot", "", "RGDNVCK", False)
-TIM = _values("tim", "shared", "SRGDNVCK", False)
-TIM_ROOT = _values("tim", "shared", "SRGDNVCK", True)
+OWN = _values("dot", "", "RGDNVW", False, fileid="10")
+OWN_DIR = _values("dot", "", "RGDNVCK", False, folder=True, fileid="11")
+TIM = _values("tim", "shared", "SRGDNVW", False, fileid="20")
+TIM_ROOT = _values("tim", "shared", "SRGDNVCK", True, folder=True, fileid="21")
+TIM2_ROOT = _values("tim", "shared", "SRGDNVCK", True, folder=True, fileid="22")
 
 # What the made-up server holds, by decoded path under the user's DAV root.
 TREE: dict[str, dict[str, str]] = {
-    "": _values("dot", "", "GDNVCK", False),
+    "": _values("dot", "", "GDNVCK", False, folder=True, fileid="1"),
     "own.txt": OWN,
-    "own": OWN,
+    "own": OWN_DIR,
     "tim": TIM_ROOT,
     "tim/a.txt": TIM,
-    "tim2": TIM_ROOT,
+    "tim2": TIM2_ROOT,
 }
 
 DEFECTS: list[tuple[str, dict[str, Any]]] = [
@@ -181,6 +209,17 @@ DEFECTS: list[tuple[str, dict[str, Any]]] = [
     ("structured-owner", {"structured": "owner-id"}),
     ("structured-mount-type", {"structured": "mount-type"}),
     ("not-207", {"http_status": 200}),
+    # Round 73: scalar href and status, this server only, a block required.
+    ("element-inside-href", {"href": BASE + "x.txt<d:x/>"}),
+    ("element-inside-status", {"status_line": "HTTP/1.1 200 OK<d:x/>"}),
+    ("href-on-another-server", {"href": "http://other.example" + BASE + "x.txt"}),
+    ("href-other-port", {"href": "http://nc:8443" + BASE + "x.txt"}),
+    ("href-other-scheme", {"href": "https://nc" + BASE + "x.txt"}),
+    ("href-not-absolute", {"href": BASE.lstrip("/") + "x.txt"}),
+    ("href-with-query", {"href": BASE + "x.txt?a=1"}),
+    ("no-block-at-all", {"ok_blocks": 0}),
+    ("status-with-a-leading-space", {"status_line": " HTTP/1.1 200 OK"}),
+    ("unclear-resource-type", {"structured": "resourcetype"}),
 ]
 
 
@@ -199,7 +238,6 @@ def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
     """A real WebDAVClient whose PROPFINDs are answered from TREE."""
     client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "dot")
     client._ensure_principal_id = mocker.AsyncMock()
-    client._transfer_resource = mocker.AsyncMock(return_value={"status_code": 201})
     before = {"old.d1": "old"}
     client._trash_snapshot = mocker.AsyncMock(
         side_effect=[before, {**before, "a.txt.d2": "tim/a.txt"}]
@@ -218,7 +256,10 @@ def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
             href = options.pop("href", url)
             status = options.pop("http_status", 207)
             return _response(url, _xml(href, TREE[path], **options), status)
-        return httpx2.Response(204, request=httpx2.Request(method, "http://nc" + url))
+        status = 201 if method == "MOVE" else 204
+        return httpx2.Response(
+            status, request=httpx2.Request(method, "http://nc" + url)
+        )
 
     client._make_request = mocker.AsyncMock(side_effect=request)
     return client
@@ -241,7 +282,19 @@ def test_real_home_file_answer_reads_as_own_files():
         "mount_type": "",
         "permissions": "RGDNVW",
         "mount_root": False,
+        "fileid": "3106",
+        "etag": '"2e86db2551c612b00099221868e6560e"',
+        "folder": False,
     }
+
+
+def test_real_share_root_answer_reads_as_a_shared_folder():
+    found = WebDAVClient._parse_mount_props(_response(BASE + "S", REAL_SHARE_ROOT))
+
+    assert found["owner"] == "tim"
+    assert found["mount_type"] == "shared"
+    assert found["mount_root"] is True
+    assert found["folder"] is True
 
 
 @pytest.mark.parametrize(
@@ -280,14 +333,51 @@ def test_unclear_answers_are_refused(label, defect):
         ({**TIM, "owner-id": ""}, "empty owner"),
         ({**TIM, "permissions": ""}, "empty permissions"),
         ({**TIM, "is-mount-root": "yes"}, "mount-root flag"),
+        ({**TIM, "is-mount-root": "True"}, "mount-root flag"),
+        ({**TIM, "fileid": ""}, "empty file id"),
+        ({**TIM, "getetag": ""}, "empty ETag"),
+        ({**TIM, "resourcetype": "<d:collection/><d:x/>"}, "resource type"),
+        ({**TIM, "resourcetype": "<oc:x/>"}, "resource type"),
+        ({**TIM, "resourcetype": "file"}, "resource type"),
     ],
-    ids=["empty-owner", "empty-permissions", "unclear-root-flag"],
+    ids=[
+        "empty-owner",
+        "empty-permissions",
+        "unclear-root-flag",
+        "capitalised-root-flag",
+        "empty-file-id",
+        "empty-etag",
+        "collection-and-more",
+        "foreign-resource-type",
+        "text-resource-type",
+    ],
 )
 def test_empty_or_unclear_values_are_refused(values, reason):
     url = BASE + "x.txt"
 
     with pytest.raises(DavDescriptionError, match=reason):
         WebDAVClient._parse_mount_props(_response(url, _xml(url, values)))
+
+
+@pytest.mark.parametrize(
+    ("href", "reason"),
+    [
+        ("remote.php/dav/files/dot/x.txt", "not absolute"),
+        ("x.txt", "not absolute"),
+        ("http://other.example/remote.php/dav/files/dot/x.txt", "another server"),
+        ("//other.example/remote.php/dav/files/dot/x.txt", "another server"),
+    ],
+    ids=["relative", "bare-name", "other-host", "scheme-relative-other-host"],
+)
+def test_the_reader_itself_refuses_paths_not_on_this_server(href, reason):
+    xml = _xml(href, TIM)
+    import xml.etree.ElementTree as ET
+
+    answer = ET.fromstring(xml).find("{DAV:}response")
+    assert answer is not None
+
+    with pytest.raises(DavDescriptionError, match=reason):
+        _strict_dav_answer(answer, "http://nc")
 
 
 @pytest.mark.parametrize("count", [0, 2])
@@ -317,7 +407,9 @@ async def test_the_clear_tree_allows_the_move(mocker):
 
     await client.guarded_move("tim/a.txt", "tim2/a.txt")
 
-    client._transfer_resource.assert_awaited_once()
+    (move,) = _sent(client, "MOVE")
+    assert move.kwargs["headers"]["If-Match"] == '"e1"'
+    assert move.kwargs["send_once"] is True
 
 
 @pytest.mark.parametrize("side", ["tim/a.txt", "tim2"], ids=["source", "dest-folder"])
@@ -328,7 +420,7 @@ async def test_unclear_side_refuses_the_move(mocker, side, label, defect):
     with pytest.raises(MoveRefusedError, match="did not clearly describe"):
         await client.guarded_move("tim/a.txt", "tim2/a.txt")
 
-    client._transfer_resource.assert_not_awaited()
+    assert _sent(client, "MOVE") == []
 
 
 @pytest.mark.parametrize(("label", "defect"), DEFECTS, ids=[d[0] for d in DEFECTS])
@@ -344,29 +436,48 @@ async def test_unclear_answer_about_the_destination_itself_refuses(
     finally:
         del TREE["tim2/a.txt"]
 
-    client._transfer_resource.assert_not_awaited()
+    assert _sent(client, "MOVE") == []
 
 
-def _described(mocker, tree: dict[str, dict[str, Any] | None]) -> Any:
-    """A client whose descriptions come straight from ``tree``."""
+def _described(mocker, tree: dict[str, dict[str, Any] | None], move: Any = 201) -> Any:
+    """A client whose descriptions come straight from ``tree``.
+
+    The MOVE is answered at ``_make_request`` with ``move``: a status, or an
+    exception to raise.
+    """
     client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "dot")
     client._ensure_principal_id = mocker.AsyncMock()
-    client._transfer_resource = mocker.AsyncMock(return_value={"status_code": 201})
 
     async def props(path: str):
         return tree.get(path)
 
+    async def request(method, url, **kwargs):
+        if isinstance(move, Exception):
+            raise move
+        response = httpx2.Response(move, request=httpx2.Request(method, "http://nc"))
+        if move >= 400:
+            raise httpx2.HTTPStatusError(
+                str(move), request=response.request, response=response
+            )
+        return response
+
     client._mount_props = mocker.AsyncMock(side_effect=props)
+    client._make_request = mocker.AsyncMock(side_effect=request)
     return client
 
 
-def _p(owner: str, mount_type: str, root: bool = False) -> dict[str, Any]:
+def _p(
+    owner: str, mount_type: str, root: bool = False, folder: bool = False
+) -> dict[str, Any]:
     perms = "SRGDNVCK" if mount_type == "shared" else "RGDNVCK"
     return {
         "owner": owner,
         "mount_type": mount_type,
         "permissions": perms,
         "mount_root": root,
+        "fileid": f"{owner}-{mount_type}-{root}-{folder}",
+        "etag": '"e1"',
+        "folder": folder or root,
     }
 
 
@@ -377,25 +488,37 @@ def _p(owner: str, mount_type: str, root: bool = False) -> dict[str, Any]:
             {"s/a.txt": _p("", "shared"), "t": _p("", "shared", True)},
             "s/a.txt",
             "t/a.txt",
-            "owner of 's/a.txt' or of the destination folder is unknown",
+            "source 's/a.txt' is described as shared but its owner is not named",
         ),
         (
             {"s/a.txt": _p("tim", "shared"), "t": _p("", "shared", True)},
             "s/a.txt",
             "t/a.txt",
-            "unknown",
+            "folder 't' is described as shared but its owner is not named",
         ),
         (
-            {"a.txt": _p("tim", ""), "own": _p("dot", "")},
+            {"a.txt": _p("tim", ""), "own": _p("dot", "", folder=True)},
             "a.txt",
             "own/a.txt",
             "described as this account's own files but belongs to tim",
         ),
         (
-            {"a.txt": _p("dot", ""), "own": _p("tim", "")},
+            {"a.txt": _p("dot", ""), "own": _p("tim", "", folder=True)},
             "a.txt",
             "own/a.txt",
             "destination folder 'own' is described as this account's own files",
+        ),
+        (
+            {"s/a.txt": _p("dot", "shared"), "t": _p("dot", "shared", True)},
+            "s/a.txt",
+            "t/a.txt",
+            "source 's/a.txt' is described as shared but its owner is this account",
+        ),
+        (
+            {"a.txt": _p("dot", ""), "t": _p("dot", "shared", True)},
+            "a.txt",
+            "t/a.txt",
+            "folder 't' is described as shared but its owner is this account",
         ),
     ],
     ids=[
@@ -403,6 +526,8 @@ def _p(owner: str, mount_type: str, root: bool = False) -> dict[str, Any]:
         "destination-owner-empty",
         "home-source-foreign-owner",
         "home-destination-foreign-owner",
+        "shared-both-sides-owned-by-this-account",
+        "shared-destination-owned-by-this-account",
     ],
 )
 async def test_owner_checks_refuse_the_move(mocker, tree, source, destination, reason):
@@ -411,11 +536,11 @@ async def test_owner_checks_refuse_the_move(mocker, tree, source, destination, r
     with pytest.raises(MoveRefusedError, match=reason):
         await client.guarded_move(source, destination)
 
-    client._transfer_resource.assert_not_awaited()
+    assert _sent(client, "MOVE") == []
 
 
-FOLDER = {**_p("dot", ""), "permissions": "RGDNVCK"}
-TIM_FOLDER = {**_p("tim", "shared"), "permissions": "SRGDNVCK"}
+FOLDER = _p("dot", "", folder=True)
+TIM_FOLDER = _p("tim", "shared", folder=True)
 
 
 @pytest.mark.parametrize(
@@ -428,52 +553,129 @@ TIM_FOLDER = {**_p("tim", "shared"), "permissions": "SRGDNVCK"}
     ],
     ids=["own-folder", "to-home-root", "within-a-share", "own-folder-into-a-share"],
 )
-async def test_folder_moves_are_allowed(mocker, tree, source, destination):
+async def test_folder_moves_are_allowed_without_a_condition(
+    mocker, tree, source, destination
+):
     client = _described(mocker, tree)
 
     result = await client.guarded_move(source, destination)
 
-    client._transfer_resource.assert_awaited_once()
+    (move,) = _sent(client, "MOVE")
+    # Nextcloud 34 answers 412 to any If-Match on a folder.
+    assert "If-Match" not in move.kwargs["headers"]
+    assert move.kwargs["headers"]["Overwrite"] == "F"
     assert "unclear" not in result
 
 
 @pytest.mark.parametrize(
     ("answer", "status"),
     [
-        ({"status_code": 207}, 207),
-        ({"status_code": 200}, 200),
-        (
-            _http_error(500, "MOVE"),
-            500,
-        ),
+        (204, 204),
+        (207, 207),
+        (200, 200),
+        (_http_error(500, "MOVE"), 500),
+        (_http_error(404, "MOVE"), 404),
+        (_http_error(409, "MOVE"), 409),
+        (_http_error(423, "MOVE"), 423),
         (httpx2.ReadTimeout("slow"), None),
     ],
-    ids=["207-multi-status", "200", "500", "no-answer"],
+    ids=[
+        "204-despite-overwrite-f",
+        "207-multi-status",
+        "200",
+        "500",
+        "404-after-sending",
+        "409-after-sending",
+        "423-after-sending",
+        "no-answer",
+    ],
 )
 async def test_an_unclear_move_answer_is_not_a_success(mocker, answer, status):
-    client = _described(mocker, {"own": FOLDER, "box": FOLDER})
-    if isinstance(answer, Exception):
-        client._transfer_resource = mocker.AsyncMock(side_effect=answer)
-    else:
-        client._transfer_resource = mocker.AsyncMock(return_value=answer)
+    tree = {"own.txt": _p("dot", ""), "box": FOLDER}
+    client = _described(mocker, tree, move=answer)
 
-    result = await client.guarded_move("own", "box/own")
+    result = await client.guarded_move("own.txt", "box/own.txt")
 
     assert result["unclear"] is True
     assert result["status_code"] == status
     assert "unclear what was moved" in result["message"]
+    assert len(_sent(client, "MOVE")) == 1
 
 
-async def test_a_refused_move_is_not_unclear(mocker):
-    client = _described(mocker, {"own": FOLDER, "box": FOLDER})
-    client._transfer_resource = mocker.AsyncMock(
-        return_value={"status_code": 409, "message": "Parent directory missing"}
-    )
+CHANGES = [
+    ("fileid", "other"),
+    ("etag", '"e2"'),
+    ("owner", "anna"),
+    ("mount_type", "external"),
+    ("permissions", "RGNVW"),
+]
 
-    result = await client.guarded_move("own", "box/own")
 
-    assert "unclear" not in result
-    assert result["status_code"] == 409
+@pytest.mark.parametrize(
+    ("side", "key", "value"),
+    [("own.txt", k, v) for k, v in CHANGES]
+    # A folder's ETag follows its contents: not part of its identity.
+    + [("box", k, v) for k, v in CHANGES if k != "etag"],
+)
+async def test_a_change_between_the_two_looks_refuses_the_move(
+    mocker, key, value, side
+):
+    first = {"own.txt": _p("dot", ""), "box": FOLDER}
+    looks: dict[str, int] = {}
+
+    async def props(path: str):
+        looks[path] = looks.get(path, 0) + 1
+        found = first.get(path)
+        if path == side and looks[path] > 1 and found is not None:
+            return {**found, key: value}
+        return found
+
+    client = _described(mocker, first)
+    client._mount_props = mocker.AsyncMock(side_effect=props)
+
+    with pytest.raises(MoveRefusedError):
+        await client.guarded_move("own.txt", "box/own.txt")
+
+    assert _sent(client, "MOVE") == []
+
+
+async def test_a_folder_whose_contents_changed_still_moves(mocker):
+    # A folder's ETag follows its contents; only its identity must hold.
+    first = {"own": FOLDER, "box": FOLDER}
+    looks: dict[str, int] = {}
+
+    async def props(path: str):
+        looks[path] = looks.get(path, 0) + 1
+        found = first.get(path)
+        if found is not None and looks[path] > 1:
+            return {**found, "etag": '"e2"'}
+        return found
+
+    client = _described(mocker, first)
+    client._mount_props = mocker.AsyncMock(side_effect=props)
+
+    await client.guarded_move("own", "box/own")
+
+    assert len(_sent(client, "MOVE")) == 1
+
+
+async def test_a_destination_taken_between_the_looks_refuses(mocker):
+    tree = {"own.txt": _p("dot", ""), "box": FOLDER}
+    looks: dict[str, int] = {}
+
+    async def props(path: str):
+        looks[path] = looks.get(path, 0) + 1
+        if path == "box/own.txt":
+            return None if looks[path] == 1 else _p("dot", "")
+        return tree.get(path)
+
+    client = _described(mocker, tree)
+    client._mount_props = mocker.AsyncMock(side_effect=props)
+
+    with pytest.raises(MoveRefusedError, match="already exists"):
+        await client.guarded_move("own.txt", "box/own.txt")
+
+    assert _sent(client, "MOVE") == []
 
 
 # --- the trash ----------------------------------------------------------------

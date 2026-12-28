@@ -1688,8 +1688,10 @@ def configure_webdav_tools(mcp: MCPServer):
         Refused, with nothing changed, where Nextcloud would not keep it in a
         trash bin: no trash bin for this account, the root of a share or a
         collective (that only removes it from this account), external or
-        federated storage, group folders, no permission to delete, or an
-        unclear answer from the server about whose file it is.
+        federated storage, group folders, no permission to delete, an
+        unclear answer from the server about whose file it is, or a file that
+        changed while it was being checked (a file is deleted only if it is
+        still the version that was looked at).
 
         Nextcloud can still delete for good in cases no client sees
         beforehand (a size limit on the trash bin, a failed database write, an
@@ -1698,7 +1700,7 @@ def configure_webdav_tools(mcp: MCPServer):
         location, and entry_ids then holds that one entry. Otherwise (no such
         entry, several, the trash bin unreadable afterwards, an unclear answer
         to the delete) success is False, entry_ids is empty, and the message
-        says to tell the user.
+        says to tell the user. The delete is sent once.
 
         Where it should land:
         * your own file: your trash. Restore it with nc_webdav_restore_from_trash.
@@ -1838,12 +1840,14 @@ def configure_webdav_tools(mcp: MCPServer):
         is the root of a share or a collective, a file from a folder someone
         shared would move into this account's own files or into another
         person's share, either side is external, federated or group-folder
-        storage, or the server's description of either side is unclear.
+        storage, the server's description of either side is unclear, or
+        either side changed while it was being checked.
         Renaming in place, moving within a share or between folders
         shared by the same person, own files into a share, and own to own are
-        fine, for files and folders alike. There, if Nextcloud's answer to the
-        move itself is unclear (not 201/204, an error, no answer), success is
-        False and the message says to check both paths and tell the user.
+        fine, for files and folders alike. The move is sent once. If
+        Nextcloud's answer to it is unclear (not 201, an error, no answer),
+        success is False and the message says to check both paths and tell
+        the user.
         """
         client = await get_client(ctx)
 

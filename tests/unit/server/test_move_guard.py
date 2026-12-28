@@ -79,18 +79,44 @@ TREE: dict[str, dict[str, Any]] = {
 }
 
 
+def _described(path: str) -> dict[str, Any] | None:
+    """TREE's entry with the identity a look also reads (file id, ETag, kind)."""
+    found = TREE.get(path)
+    if found is None:
+        return None
+    folder = "." not in path.rpartition("/")[2]
+    return {**found, "fileid": f"id-{path}", "etag": '"e1"', "folder": folder}
+
+
 def _client(mocker, *, move_status: int = 201) -> Any:
+    """Looks come from TREE; the guarded MOVE is recorded at _make_request."""
     client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "dot")
     client._ensure_principal_id = mocker.AsyncMock()
 
     async def props(path: str):
-        return TREE.get(path)
+        return _described(path)
+
+    async def request(method, url, **kwargs):
+        response = httpx2.Response(
+            move_status, request=httpx2.Request(method, "http://nc" + url)
+        )
+        if move_status >= 400:
+            raise httpx2.HTTPStatusError(
+                str(move_status), request=response.request, response=response
+            )
+        return response
 
     client._mount_props = mocker.AsyncMock(side_effect=props)
+    client._make_request = mocker.AsyncMock(side_effect=request)
+    # The unguarded path (switch off) still goes through _transfer_resource.
     client._transfer_resource = mocker.AsyncMock(
         return_value={"status_code": move_status}
     )
     return client
+
+
+def _moves(client) -> list:
+    return [c for c in client._make_request.await_args_list if c.args[0] == "MOVE"]
 
 
 @pytest.mark.parametrize(
@@ -117,9 +143,13 @@ async def test_allowed_moves(mocker, source, destination):
 
     result = await client.guarded_move(source, destination)
 
-    client._transfer_resource.assert_awaited_once_with(
-        "MOVE", source, destination, False
-    )
+    (move,) = _moves(client)
+    assert move.args[1] == client._webdav_path(source)
+    headers = move.kwargs["headers"]
+    assert headers["Overwrite"] == "F"
+    assert headers["Destination"].endswith(client._webdav_path(destination))
+    assert headers["If-Match"] == '"e1"'
+    assert move.kwargs["send_once"] is True
     assert result["status_code"] == 201
 
 
@@ -154,7 +184,7 @@ async def test_refused_before_anything_moves(mocker, source, destination, reason
     with pytest.raises(MoveRefusedError, match=reason):
         await client.guarded_move(source, destination)
 
-    client._transfer_resource.assert_not_awaited()
+    assert _moves(client) == []
 
 
 @pytest.mark.parametrize(
@@ -171,7 +201,7 @@ async def test_spelling_does_not_get_around_it(mocker, source, destination):
     with pytest.raises(MoveRefusedError, match="own files"):
         await client.guarded_move(source, destination)
 
-    client._transfer_resource.assert_not_awaited()
+    assert _moves(client) == []
 
 
 @pytest.mark.parametrize(
@@ -188,14 +218,35 @@ async def test_dot_dot_is_refused(mocker, source, destination):
     with pytest.raises(ValueError, match="'..'"):
         await client.guarded_move(source, destination)
 
-    client._transfer_resource.assert_not_awaited()
+    assert _moves(client) == []
 
 
-async def test_server_side_existing_destination_is_a_refusal(mocker):
+async def test_412_with_the_destination_now_taken_says_so(mocker):
     client = _client(mocker, move_status=412)
+    seen: list[str] = []
+
+    async def props(path: str):
+        # Free at both looks before the MOVE, taken by the time of the 412.
+        seen.append(path)
+        if path == "new.txt":
+            return _described("own.txt") if seen.count(path) > 2 else None
+        return _described(path)
+
+    client._mount_props = mocker.AsyncMock(side_effect=props)
 
     with pytest.raises(MoveRefusedError, match="already exists"):
         await client.guarded_move("own.txt", "new.txt")
+
+    assert len(_moves(client)) == 1
+
+
+async def test_412_with_the_destination_free_says_the_source_changed(mocker):
+    client = _client(mocker, move_status=412)
+
+    with pytest.raises(MoveRefusedError, match="source 'own.txt' changed after"):
+        await client.guarded_move("own.txt", "new.txt")
+
+    assert len(_moves(client)) == 1
 
 
 async def test_unreadable_source_is_refused(mocker):
@@ -265,7 +316,7 @@ async def test_tool_uses_the_guard_with_the_switch_on(switch, tool_client, mocke
             {"source_path": "tim/a.txt", "destination_path": "mine.txt"},
         )
 
-    client._transfer_resource.assert_not_awaited()
+    assert _moves(client) == []
 
 
 async def test_tool_moves_freely_with_the_switch_off(switch, tool_client, mocker):

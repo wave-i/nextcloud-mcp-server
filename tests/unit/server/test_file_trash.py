@@ -48,7 +48,9 @@ def _props(
     mount_type: str = "",
     permissions: str = "RGDNVW",
     mount_root: str = "false",
+    folder: bool = False,
 ) -> bytes:
+    kind = "<d:collection/>" if folder else ""
     return (
         '<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" '
         'xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">'
@@ -56,7 +58,9 @@ def _props(
         f"<d:prop><oc:owner-id>{owner}</oc:owner-id>"
         f"<nc:mount-type>{mount_type}</nc:mount-type>"
         f"<oc:permissions>{permissions}</oc:permissions>"
-        f"<nc:is-mount-root>{mount_root}</nc:is-mount-root></d:prop>"
+        f"<nc:is-mount-root>{mount_root}</nc:is-mount-root>"
+        "<oc:fileid>42</oc:fileid><d:getetag>&quot;e1&quot;</d:getetag>"
+        f"<d:resourcetype>{kind}</d:resourcetype></d:prop>"
         "<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
         "</d:multistatus>"
     ).encode()
@@ -107,7 +111,7 @@ def _client(
                 raise _error(props)
             body = props
             if url.endswith("/.Collectives/c"):
-                body = _props(mount_type="collective", mount_root="true")
+                body = _props(mount_type="collective", mount_root="true", folder=True)
             # Like Nextcloud: one response whose href is the requested path.
             return httpx2.Response(
                 207,

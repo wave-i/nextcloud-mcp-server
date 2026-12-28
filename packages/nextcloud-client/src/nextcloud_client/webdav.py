@@ -493,14 +493,15 @@ _PROPSTAT_PARTS = frozenset(
 _DAV_STATUS_LINE = re.compile(r"HTTP/\d(?:\.\d)? (\d{3})(?: [^\r\n]*)?")
 
 
-def _strict_multistatus(response: Response) -> tuple[ET.Element, str]:
-    """The multistatus root of a PROPFIND answer, and the requested path.
+def _strict_multistatus(response: Response) -> tuple[ET.Element, str, str]:
+    """The multistatus root of a PROPFIND answer, the requested path, its origin.
 
     Raises :class:`DavDescriptionError` unless the answer is a 207 whose body
     is a multistatus with nothing but responses in it, and its request is known.
+    The origin is ``scheme://host[:port]`` of the request, lower-cased.
     """
     try:
-        requested = unquote(urlsplit(str(response.request.url)).path)
+        url = urlsplit(str(response.request.url))
     except RuntimeError as e:
         raise DavDescriptionError("the request behind the answer is unknown") from e
     if response.status_code != 207:
@@ -515,27 +516,64 @@ def _strict_multistatus(response: Response) -> tuple[ET.Element, str]:
         str(part.tag) not in _MULTISTATUS_PARTS for part in root
     ):
         raise DavDescriptionError("the answer has parts a multistatus does not have")
-    return root, requested.rstrip("/")
+    origin = f"{url.scheme}://{url.netloc}".lower()
+    return root, unquote(url.path).rstrip("/"), origin
 
 
-def _strict_dav_answer(answer: ET.Element) -> tuple[str, dict[str, str | None]]:
+def _dav_text(element: ET.Element | None) -> str | None:
+    """The text of a scalar element, exactly as sent; None if absent or nested.
+
+    Nothing is stripped: a leading or trailing space, also a no-break space,
+    is part of a name, and " A/notes.txt" is not "A/notes.txt".
+    """
+    if element is None or len(element):
+        return None
+    return element.text or ""
+
+
+def _reason(error: BaseException) -> str:
+    """Why a read failed, without the URL or path an HTTP error carries."""
+    if isinstance(error, DavDescriptionError):
+        return str(error)
+    if isinstance(error, HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return type(error).__name__
+
+
+def _strict_dav_answer(
+    answer: ET.Element, origin: str
+) -> tuple[str, dict[str, ET.Element]]:
     """The decoded href path and the ``200`` properties of one ``response``.
 
     Raises :class:`DavDescriptionError` unless the response names exactly one
-    path, has no parts other than href, propstat and a description, and every
-    propstat has exactly one prop and exactly one well-formed status. A
-    property may appear once in the whole response: listed twice, in one
-    block or in two blocks with different statuses, it says two things. A
-    ``200`` value with child elements where text belongs reads as None.
+    path, as a scalar href that is a local absolute path or a URL on the
+    request's own origin; has no parts other than href, propstat and a
+    description; has at least one propstat; and every propstat has exactly one
+    prop and exactly one well-formed scalar status. A property may appear once
+    in the whole response: listed twice, in one block or in two blocks with
+    different statuses, it says two things. Values are returned as elements;
+    read text with :func:`_dav_text`.
     """
     if any(str(part.tag) not in _RESPONSE_PARTS for part in answer):
         raise DavDescriptionError("an answer has parts a response does not have")
     hrefs = answer.findall("{DAV:}href")
-    if len(hrefs) != 1 or not (hrefs[0].text or "").strip():
+    href = _dav_text(hrefs[0]) if len(hrefs) == 1 else None
+    if not href:
         raise DavDescriptionError("an answer does not name exactly one path")
+    where = urlsplit(href)
+    if where.scheme or where.netloc:
+        if f"{where.scheme}://{where.netloc}".lower() != origin:
+            raise DavDescriptionError("an answer names a path on another server")
+    elif not where.path.startswith("/"):
+        raise DavDescriptionError("an answer names a path that is not absolute")
+    if where.query or where.fragment:
+        raise DavDescriptionError("an answer names a path with a query or fragment")
+    propstats = answer.findall("{DAV:}propstat")
+    if not propstats:
+        raise DavDescriptionError("an answer has no block of properties")
     seen: set[str] = set()
-    values: dict[str, str | None] = {}
-    for propstat in answer.findall("{DAV:}propstat"):
+    values: dict[str, ET.Element] = {}
+    for propstat in propstats:
         if any(str(part.tag) not in _PROPSTAT_PARTS for part in propstat):
             raise DavDescriptionError("a block of properties has unexpected parts")
         statuses = propstat.findall("{DAV:}status")
@@ -545,7 +583,7 @@ def _strict_dav_answer(answer: ET.Element) -> tuple[str, dict[str, str | None]]:
                 "a block of properties does not have exactly one status and one "
                 "list of properties"
             )
-        line = _DAV_STATUS_LINE.fullmatch((statuses[0].text or "").strip())
+        line = _DAV_STATUS_LINE.fullmatch(_dav_text(statuses[0]) or "")
         if line is None:
             raise DavDescriptionError("a block of properties has an unreadable status")
         for child in props[0]:
@@ -554,9 +592,8 @@ def _strict_dav_answer(answer: ET.Element) -> tuple[str, dict[str, str | None]]:
                 raise DavDescriptionError("the server sent a property twice")
             seen.add(tag)
             if line.group(1) == "200":
-                values[tag] = None if len(child) else (child.text or "").strip()
-    path = unquote(urlsplit((hrefs[0].text or "").strip()).path).rstrip("/")
-    return path, values
+                values[tag] = child
+    return unquote(where.path).rstrip("/"), values
 
 
 def _trash_location_key(location: str) -> str:
@@ -591,10 +628,6 @@ def _clean_dav_path(path: str) -> str:
 # Anything else -- external storage, federated shares, group folders -- is
 # refused: their trash depends on settings the client cannot read.
 _TRASHABLE_MOUNT_TYPES = frozenset({"", "shared", "collective"})
-
-# Transfer answers that _transfer_conflict_result turns into a result: the
-# server refused, nothing moved.
-_WEBDAV_TRANSFER_CONFLICTS = frozenset({404, 409, 412})
 
 
 class WebDAVClient(BaseNextcloudClient):
@@ -3287,21 +3320,26 @@ class WebDAVClient(BaseNextcloudClient):
         ("mount_type", "{http://nextcloud.org/ns}mount-type"),
         ("permissions", "{http://owncloud.org/ns}permissions"),
         ("is_mount_root", "{http://nextcloud.org/ns}is-mount-root"),
+        ("fileid", "{http://owncloud.org/ns}fileid"),
+        ("etag", "{DAV:}getetag"),
     )
+    _RESOURCETYPE = "{DAV:}resourcetype"
 
     async def _mount_props(self, path: str) -> Dict[str, Any] | None:
-        """Owner, mount type, permissions and mount-root flag; None on 404.
+        """What the guards need to know about ``path``; None on 404.
 
-        Raises :class:`DavDescriptionError` unless the answer is exactly one
-        response, about exactly the requested path, with all four properties
-        in a single ``200`` block (see :meth:`_parse_mount_props`).
+        Owner, mount type, permissions, mount-root flag, file id, ETag and
+        whether it is a folder. Raises :class:`DavDescriptionError` unless the
+        answer is exactly one response, about exactly the requested path, with
+        every property in a single ``200`` block (see :meth:`_parse_mount_props`).
         """
         body = (
             '<?xml version="1.0" encoding="utf-8"?>'
             '<d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" '
             'xmlns:nc="http://nextcloud.org/ns"><d:prop>'
             "<oc:owner-id /><nc:mount-type /><oc:permissions />"
-            "<nc:is-mount-root /></d:prop></d:propfind>"
+            "<nc:is-mount-root /><oc:fileid /><d:getetag /><d:resourcetype />"
+            "</d:prop></d:propfind>"
         )
         try:
             response = await self._make_request(
@@ -3318,26 +3356,27 @@ class WebDAVClient(BaseNextcloudClient):
 
     @classmethod
     def _parse_mount_props(cls, response: Response) -> Dict[str, Any]:
-        """Read the four guard properties, refusing anything but a clear answer.
+        """Read the guard properties, refusing anything but a clear answer.
 
         A property the server leaves out, or lists in a 404 block, must not
         read as an empty value: an empty ``mount-type`` means the account's own
         files, and two empty owners would compare equal. So every property must
         be present in the one ``200`` block. Present but empty is kept apart
         from absent: Nextcloud 34 sends ``<nc:mount-type></nc:mount-type>`` for
-        a file in the account's own files.
+        a file in the account's own files. Values are taken exactly as sent.
 
         The structure is read strictly too (:func:`_strict_dav_answer`): one
-        href, one status and one prop per block, no property in two blocks,
-        no unexpected parts, and a 207 status.
+        scalar href on this server, one scalar status and one prop per block,
+        no property in two blocks, no unexpected parts, and a 207 status. The
+        resource type must be empty (a file) or exactly a collection (a folder).
         """
-        root, requested = _strict_multistatus(response)
+        root, requested, origin = _strict_multistatus(response)
         answers = root.findall("{DAV:}response")
         if len(answers) != 1:
             raise DavDescriptionError(
                 f"the server sent {len(answers)} answers for one path"
             )
-        href, values = _strict_dav_answer(answers[0])
+        href, values = _strict_dav_answer(answers[0], origin)
         if href != requested:
             raise DavDescriptionError("the server answered about another path")
         ok_blocks = [
@@ -3349,29 +3388,81 @@ class WebDAVClient(BaseNextcloudClient):
             raise DavDescriptionError(
                 "the server did not send exactly one block of readable properties"
             )
+        info = {
+            key: _dav_text(values.get(qualified))
+            for key, qualified in cls._TRASH_CHECK_PROPS
+        }
         missing = [
             qualified.rpartition("}")[2]
-            for _, qualified in cls._TRASH_CHECK_PROPS
-            if values.get(qualified) is None
+            for key, qualified in cls._TRASH_CHECK_PROPS
+            if info[key] is None
         ]
         if missing:
             raise DavDescriptionError("the server did not send " + ", ".join(missing))
-        info = {
-            key: str(values[qualified]) for key, qualified in cls._TRASH_CHECK_PROPS
-        }
+        kind = values.get(cls._RESOURCETYPE)
+        if kind is None:
+            raise DavDescriptionError("the server did not send resourcetype")
         if not info["owner_id"]:
             raise DavDescriptionError("the server sent an empty owner")
         if not info["permissions"]:
             raise DavDescriptionError("the server sent empty permissions")
-        root_flag = info["is_mount_root"].lower()
-        if root_flag not in ("true", "false"):
+        if not info["fileid"]:
+            raise DavDescriptionError("the server sent an empty file id")
+        if not info["etag"]:
+            raise DavDescriptionError("the server sent an empty ETag")
+        if info["is_mount_root"] not in ("true", "false"):
             raise DavDescriptionError("the server sent an unclear mount-root flag")
+        kinds = [str(child.tag) for child in kind]
+        if (kind.text or "").strip() or kinds not in ([], ["{DAV:}collection"]):
+            raise DavDescriptionError("the server sent an unclear resource type")
         return {
             "owner": info["owner_id"],
             "mount_type": info["mount_type"],
             "permissions": info["permissions"],
-            "mount_root": root_flag == "true",
+            "mount_root": info["is_mount_root"] == "true",
+            "fileid": info["fileid"],
+            "etag": info["etag"],
+            "folder": kinds == ["{DAV:}collection"],
         }
+
+    # What must not change between the first look and the action. A folder's
+    # ETag changes whenever anything inside it changes, so folders are held
+    # to their file id, mount and owner only.
+    _FILE_IDENTITY = (
+        "fileid",
+        "etag",
+        "owner",
+        "mount_type",
+        "permissions",
+        "mount_root",
+        "folder",
+    )
+    _FOLDER_IDENTITY = (
+        "fileid",
+        "owner",
+        "mount_type",
+        "permissions",
+        "mount_root",
+        "folder",
+    )
+
+    @classmethod
+    def _identity(cls, found: Dict[str, Any]) -> tuple:
+        keys = cls._FOLDER_IDENTITY if found["folder"] else cls._FILE_IDENTITY
+        return tuple(found[key] for key in keys)
+
+    async def _send_guarded(
+        self, method: str, path: str, headers: Dict[str, str]
+    ) -> Response:
+        """Send a guarded MOVE or DELETE exactly once (``send_once``).
+
+        No automatic resend after a timeout, 5xx, 423 or 429: the first send
+        may have landed, and a second one could act on a file that took its
+        place. The caller reports whatever comes back.
+        """
+        return await self._make_request(
+            method, self._webdav_path(path), headers=headers, send_once=True
+        )
 
     async def guarded_move(
         self, source_path: str, destination_path: str
@@ -3390,11 +3481,30 @@ class WebDAVClient(BaseNextcloudClient):
           in this account's own files, or in a folder another person shared;
         * the server's description of the source, the destination or its folder
           is unclear (:class:`DavDescriptionError`), either owner of a move
-          between shares is empty, or a side described as this account's own
-          files names another owner.
+          between shares is empty, a side described as this account's own
+          files names another owner, or a side described as shared names this
+          account (or nobody) as owner;
+        * the source or the destination folder changed between the first look
+          and a second one right before the MOVE (file id, mount, owner,
+          permissions; for a file also its ETag);
+        * Nextcloud refuses the conditional MOVE with 412: a file is sent with
+          ``If-Match`` on the ETag of the first look, so a file replaced since
+          (also by another one at the same path) is not moved.
+
+        Folders cannot carry the condition (Sabre compares ETags on files only;
+        Nextcloud 34 answers 412 to any If-Match on a folder), so for a folder
+        the gap between the second look and the MOVE stays open. So does a
+        file overwritten within the same second as its previous write:
+        Nextcloud may keep its ETag then.
+
+        The MOVE is sent once. Anything but 201, an error or no answer is
+        reported as unclear (``unclear``: True), never as success or as
+        "nothing moved": a 204 would mean the destination existed despite
+        ``Overwrite: F``, a 207 that part of a folder moved.
 
         Allowed: renaming in place, moving within one share or between folders
-        shared by the same owner, own files into a share, own to own.
+        shared by the same owner, own files into a share, own to own, for files
+        and folders alike.
         """
         await self._ensure_principal_id()
         source = _clean_dav_path(source_path)
@@ -3412,7 +3522,7 @@ class WebDAVClient(BaseNextcloudClient):
                 raise MoveRefusedError(
                     f"the server did not clearly describe the {what} {path!r} ({e})."
                 ) from e
-            except (HTTPStatusError, ValueError) as e:
+            except (HTTPError, ValueError) as e:
                 raise MoveRefusedError(f"the {what} {path!r} cannot be read.") from e
 
         async def props(path: str, what: str) -> Dict[str, Any]:
@@ -3421,19 +3531,31 @@ class WebDAVClient(BaseNextcloudClient):
                 raise MoveRefusedError(f"the {what} {path!r} does not exist.")
             return found
 
-        def own_files_check(found: Dict[str, Any], path: str, what: str) -> None:
+        def owner_check(found: Dict[str, Any], path: str, what: str) -> None:
             # An empty mount type means "this account's own files" only when
-            # the owner says so too; anything else is a description to distrust.
+            # the owner says so too, and "shared" only with another owner;
+            # anything else is a description to distrust.
             if found["mount_type"] == "" and found["owner"] != me:
                 raise MoveRefusedError(
                     f"the {what} {path!r} is described as this account's own "
                     f"files but belongs to {found['owner'] or 'nobody named'}."
+                )
+            if found["mount_type"] == "shared" and found["owner"] in ("", me):
+                raise MoveRefusedError(
+                    f"the {what} {path!r} is described as shared but its owner "
+                    f"is {'this account' if found['owner'] else 'not named'}."
                 )
 
         def plain(found: Dict[str, Any]) -> bool:
             return (
                 found["mount_type"] in ("", "shared")
                 and "M" not in found["permissions"]
+            )
+
+        def changed(path: str, what: str) -> MoveRefusedError:
+            return MoveRefusedError(
+                f"the {what} {path!r} changed while it was being checked. Look "
+                "at it again."
             )
 
         src = await props(source, "source")
@@ -3450,7 +3572,7 @@ class WebDAVClient(BaseNextcloudClient):
             raise MoveRefusedError(
                 f"{source!r} is on external, federated or group-folder storage."
             )
-        own_files_check(src, source, "source")
+        owner_check(src, source, "source")
         existing = await lookup(destination, "destination")
         if existing is not None:
             raise MoveRefusedError(
@@ -3467,7 +3589,7 @@ class WebDAVClient(BaseNextcloudClient):
                 f"{destination!r} would be on external, federated or group-folder "
                 "storage."
             )
-        own_files_check(dst, parent, "destination folder")
+        owner_check(dst, parent, "destination folder")
         if src["mount_type"] == "shared":
             owner = src["owner"]
             if not owner or not dst["owner"]:
@@ -3487,24 +3609,65 @@ class WebDAVClient(BaseNextcloudClient):
                     "trash bin."
                 )
 
-        paths = {"source_path": source, "destination_path": destination}
-        try:
-            result = await self._transfer_resource("MOVE", source, destination, False)
-        except Exception as e:  # noqa: BLE001 -- the MOVE may have been applied
-            status = e.response.status_code if isinstance(e, HTTPStatusError) else None
-            return {**paths, **self._unclear_move(source, destination, status)}
-        status = result.get("status_code")
-        if status == 412:
+        # Look again right before the MOVE, the source last.
+        again = await lookup(parent, "destination folder")
+        if again is None or self._identity(again) != self._identity(dst):
+            raise changed(parent, "destination folder")
+        if await lookup(destination, "destination") is not None:
             raise MoveRefusedError(
                 f"something already exists at {destination!r}. Choose a free "
                 "destination."
             )
-        if status in _WEBDAV_TRANSFER_CONFLICTS:
-            # Refused by the server (conflict, lock, permission): nothing moved.
-            return {**result, **paths}
-        if status not in (201, 204):
-            return {**paths, **self._unclear_move(source, destination, status)}
-        return {**result, **paths}
+        again = await lookup(source, "source")
+        if again is None or self._identity(again) != self._identity(src):
+            raise changed(source, "source")
+
+        headers = {
+            "Destination": self._dav_header_uri(self._webdav_path(destination)),
+            "Overwrite": "F",
+        }
+        if not src["folder"]:
+            headers["If-Match"] = src["etag"]
+        paths = {"source_path": source, "destination_path": destination}
+        try:
+            response = await self._send_guarded("MOVE", source, headers)
+        except HTTPStatusError as e:
+            if e.response.status_code == 412:
+                # Sabre checks both conditions before it moves anything.
+                await self._refuse_precondition_failed(source, destination)
+            return {
+                **paths,
+                **self._unclear_move(source, destination, e.response.status_code),
+            }
+        except Exception:  # noqa: BLE001 -- the MOVE may have been applied
+            return {**paths, **self._unclear_move(source, destination, None)}
+        if response.status_code != 201:
+            return {
+                **paths,
+                **self._unclear_move(source, destination, response.status_code),
+            }
+        return {"status_code": 201, **paths}
+
+    async def _refuse_precondition_failed(self, source: str, destination: str) -> None:
+        """Explain a 412 to the guarded MOVE; nothing was moved. Always raises."""
+        try:
+            occupied: bool | None = await self._mount_props(destination) is not None
+        except Exception:  # noqa: BLE001 -- only the explanation is at stake
+            occupied = None
+        if occupied:
+            raise MoveRefusedError(
+                f"something already exists at {destination!r}. Choose a free "
+                "destination."
+            )
+        if occupied is False:
+            raise MoveRefusedError(
+                f"the source {source!r} changed after it was checked. Look at it again."
+            )
+        raise MoveRefusedError(
+            f"Nextcloud refused the move of {source!r}: either something now "
+            f"exists at {destination!r} or the source changed after it was "
+            "checked."
+        )
 
     @staticmethod
     def _unclear_move(
@@ -3512,17 +3675,13 @@ class WebDAVClient(BaseNextcloudClient):
     ) -> Dict[str, Any]:
         """The result of a MOVE that was sent but not clearly answered.
 
-        A 207 means part of a folder may have moved; an error or no answer
-        after sending leaves open whether anything moved. Either way it must
-        not read as a success, nor as "nothing was moved".
+        A 204 means the destination existed despite ``Overwrite: F``; a 207
+        that part of a folder may have moved; an error or no answer after
+        sending leaves open whether anything moved. None of it may read as a
+        success, nor as "nothing was moved". The log line names no path.
         """
         answer = f"answered {status}" if status is not None else "did not answer"
-        logger.error(
-            "MOVE %r -> %r: Nextcloud %s, so it is unclear what was moved",
-            source,
-            destination,
-            answer,
-        )
+        logger.warning("Guarded MOVE: Nextcloud %s; unclear what was moved", answer)
         return {
             "status_code": status,
             "unclear": True,
@@ -3564,11 +3723,11 @@ class WebDAVClient(BaseNextcloudClient):
             content=self._propfind_body(self._TRASH_PROPS),
             headers={"Depth": "1", "Content-Type": "application/xml"},
         )
-        root, requested = _strict_multistatus(response)
+        root, requested, origin = _strict_multistatus(response)
         selves = 0
         entries: Dict[str, str | None] = {}
         for answer in root.findall("{DAV:}response"):
-            path, values = _strict_dav_answer(answer)
+            path, values = _strict_dav_answer(answer, origin)
             if path == requested:
                 selves += 1
                 continue
@@ -3579,7 +3738,7 @@ class WebDAVClient(BaseNextcloudClient):
                 )
             if entry_id in entries:
                 raise DavDescriptionError("the trash listing names an entry twice")
-            entries[entry_id] = values.get(self._TRASH_LOCATION)
+            entries[entry_id] = _dav_text(values.get(self._TRASH_LOCATION))
         if selves != 1:
             raise DavDescriptionError(
                 "the trash listing does not describe the trash bin itself exactly once"
@@ -3620,6 +3779,16 @@ class WebDAVClient(BaseNextcloudClient):
         user's own files with another owner, a shared file without a foreign
         owner, a page whose collective cannot be found, or a trash listing that
         cannot be read strictly.
+
+        Right before the DELETE the path is read again; if its file id, mount,
+        owner or permissions (for a file also its ETag) changed, it is refused.
+        The DELETE is sent once, never resent, and for a file carries
+        ``If-Match`` on the ETag of the first look, so a file replaced in the
+        meantime is not deleted: Nextcloud answers 412, which is refused too
+        (nothing deleted). Folders cannot carry the condition, and a file
+        overwritten within the same second may keep its ETag, so those gaps
+        stay open. A 404 to the DELETE itself is not "nothing there" (only a
+        look may say that): it counts as an unclear answer.
 
         Nextcloud can still delete permanently in cases no client can see in
         advance (an admin-set ``trashbin_size`` smaller than the file, a failed
@@ -3700,7 +3869,7 @@ class WebDAVClient(BaseNextcloudClient):
             except (DavDescriptionError, HTTPError) as e:
                 raise FileTrashUnavailableError(
                     f"the collective around {path!r} could not be read clearly "
-                    f"({e}), so its trash entry could not be recognised"
+                    f"({_reason(e)}), so its trash entry could not be recognised"
                 ) from e
             expected = target[len(collective) + 1 :]
         expected_key = _trash_location_key(expected)
@@ -3709,8 +3878,25 @@ class WebDAVClient(BaseNextcloudClient):
         except (DavDescriptionError, HTTPError) as e:
             raise FileTrashUnavailableError(
                 f"this account's trash bin could not be read clearly before the "
-                f"delete ({e}), so a new entry could not be recognised afterwards"
+                f"delete ({_reason(e)}), so a new entry could not be recognised "
+                "afterwards"
             ) from e
+
+        # Look again right before the DELETE. Only a look may say "nothing
+        # there"; a 404 to the DELETE itself does not.
+        try:
+            again = await self._mount_props(target)
+        except (DavDescriptionError, HTTPError) as e:
+            raise FileTrashUnavailableError(
+                f"{path!r} could not be read clearly again right before the "
+                f"delete ({_reason(e)})"
+            ) from e
+        if again is None:
+            return {"status_code": 404}
+        if self._identity(again) != self._identity(found):
+            raise FileTrashUnavailableError(
+                f"{path!r} changed while it was being checked. Look at it again"
+            )
 
         where = {"collective": "collective", "shared": "owner"}.get(mount_type, "own")
         result: Dict[str, Any] = {
@@ -3721,21 +3907,36 @@ class WebDAVClient(BaseNextcloudClient):
         }
 
         def unconfirmed(recovery: str, detail: str) -> Dict[str, Any]:
-            logger.error(
-                "Deleted %r (%s), but recovery is not confirmed: %s",
-                path,
-                where,
-                detail,
-            )
+            # No path, no file name, no raw exception: this lands in the
+            # server's log.
+            if recovery == "unclear_delete":
+                logger.warning(
+                    "Trash delete (%s trash): unclear whether anything was "
+                    "deleted (HTTP %s)",
+                    where,
+                    result["status_code"],
+                )
+            else:
+                logger.warning(
+                    "Trash delete (%s trash): deleted, recovery not confirmed (%s)",
+                    where,
+                    recovery,
+                )
             return {**result, "recovery": recovery, "detail": detail}
 
         # From here on the DELETE may have happened: nothing below may read as
-        # "nothing was deleted". Never sends X-NC-Skip-Trashbin.
+        # "nothing was deleted". Sent once, with the file's ETag as condition.
+        # Never sends X-NC-Skip-Trashbin.
+        headers = {} if found["folder"] else {"If-Match": found["etag"]}
         try:
-            delete = await self._make_request("DELETE", self._webdav_path(target))
+            delete = await self._send_guarded("DELETE", target, headers)
         except HTTPStatusError as e:
-            if e.response.status_code == 404:
-                return {"status_code": 404}
+            if e.response.status_code == 412:
+                # Sabre checks If-Match before it deletes anything.
+                raise FileTrashUnavailableError(
+                    f"{path!r} changed after it was checked (Nextcloud refused "
+                    "the conditional delete). Look at it again"
+                ) from e
             result["status_code"] = e.response.status_code
             return unconfirmed(
                 "unclear_delete",
@@ -3756,7 +3957,8 @@ class WebDAVClient(BaseNextcloudClient):
             after = await self._trash_snapshot()
         except Exception as e:  # noqa: BLE001 -- deleted; only the check failed
             return unconfirmed(
-                "unreadable", f"the trash bin could not be read afterwards ({e})"
+                "unreadable",
+                f"the trash bin could not be read afterwards ({_reason(e)})",
             )
         matches = [
             entry_id

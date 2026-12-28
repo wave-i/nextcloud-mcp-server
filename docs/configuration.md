@@ -2034,7 +2034,31 @@ file without another owner, or a trash listing that cannot be read strictly
 before the delete. "Unclear" also covers the shape of the answer: anything but a
 207 multistatus, a second href, a second status or property list in one block, a
 status line that is not `HTTP/x.y NNN`, a property listed twice (in one block, or
-in two blocks with different statuses), parts a WebDAV answer does not have.
+in two blocks with different statuses), parts a WebDAV answer does not have, an
+element inside an href, status or property value, an href on another server
+(only a local absolute path or the request's own origin is accepted), an answer
+without any block of properties, an empty file id or ETag, or a resource type
+other than none (a file) or exactly a collection (a folder).
+
+**The file deleted is the file looked at.** The first look records the file id,
+ETag, owner, mount type, permissions and kind. Right before the DELETE the path
+is looked at again; anything changed refuses, and a path gone by then is
+reported as nothing there (only a look may say so). A file is deleted with
+`If-Match` on the ETag of that look, so a file replaced in between is not
+deleted: Nextcloud 34 answers 412 and changes nothing, and that is refused too.
+Two gaps remain, measured on Nextcloud 34. A folder cannot carry the condition
+(Sabre answers 412 to any `If-Match` on a folder, even the right ETag), and a
+folder's ETag follows its contents, so for a folder only its id, owner, mount
+and kind are compared and a change in the moment between the second look and
+the DELETE is not caught. And Nextcloud can give a file overwritten within the
+same second the same ETag, so `If-Match` cannot tell those two versions apart
+(a file deleted and created again gets a new id, which the second look
+catches).
+
+**Sent once.** The DELETE is sent exactly once: no automatic resend after a
+timeout, 5xx, 423 or 429, since the first send may have landed and a resend
+could hit a file that took its place. Any answer but 200/204 (a 404 included),
+an error or no answer is `unclear_delete`.
 
 This does not promise that nothing is ever deleted for good. Nextcloud can still
 delete permanently in cases no client can see beforehand: an admin-set
@@ -2069,16 +2093,28 @@ shared would go into the account's own files or into a folder another person
 shared, or either side is external, federated or group-folder storage. It is
 also refused when the server's description of the source, the destination or
 its folder is unclear: not exactly one answer for exactly that path, a property
-missing from it (`owner-id`, `mount-type`, `permissions`, `is-mount-root`), an
-empty owner, a path described as the account's own files that belongs to
-someone else, or an answer of unclear shape (as for the trash above). Allowed,
+missing from it (`owner-id`, `mount-type`, `permissions`, `is-mount-root`,
+`fileid`, `getetag`, `resourcetype`), an empty owner, a path described as the
+account's own files that belongs to someone else, a path described as shared
+whose owner is this account or not named, or an answer of unclear shape (as for
+the trash above). Right before the MOVE the destination folder, the destination
+and then the source are looked at again; a change refuses. A file is moved with
+`If-Match` on its ETag and `Overwrite: F`; a 412 is explained by looking again
+(something now at the destination, or the source changed). Folders move without
+the condition, with the same gap as for the trash above. Allowed,
 for files and folders alike:
 renaming in place, moving within a share or between folders shared by the same
 person, own files into a share, own to own. Paths are checked and moved in one
 cleaned spelling (no `..`, `.` or empty segments), so double or trailing
-slashes do not change the outcome. A MOVE answered with anything but 201/204
-(a 207 can mean part of a folder moved), an error or no answer has
+slashes do not change the outcome. The MOVE is sent exactly once. A MOVE
+answered with anything but 201 (a 204 would mean the destination existed despite
+`Overwrite: F`, a 207 that part of a folder moved), an error or no answer has
 `success: false` and asks the agent to check both paths and tell the user.
+
+Neither operation logs a path, a file name or a raw exception text. Note that
+the MCP SDK logs the message of every failed tool call at INFO
+(`mcp.server.mcpserver.server`), and refusal messages name the path for the
+agent; raise that logger to WARNING where file names must stay out of the log.
 
 `nc_webdav_copy_resource` keeps its rule from above: `overwrite=true` needs
 `if_destination_match`, which then replaces that exact version of the
