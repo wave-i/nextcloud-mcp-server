@@ -29,6 +29,12 @@ from nextcloud_client.webdav import (
 from nextcloud_mcp_server.config import _DEFAULTS, _reload_config, set_override
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._nc34_answers import (  # noqa: F401
+    date_header,
+    server_clock,
+    trash_listing,
+    xml_headers,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -141,7 +147,10 @@ def _xml(
 
 def _response(url: str, content: bytes, status: int = 207) -> httpx2.Response:
     return httpx2.Response(
-        status, content=content, request=httpx2.Request("PROPFIND", "http://nc" + url)
+        status,
+        content=content,
+        request=httpx2.Request("PROPFIND", "http://nc" + url),
+        headers=xml_headers(),
     )
 
 
@@ -240,7 +249,10 @@ def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
     client._ensure_principal_id = mocker.AsyncMock()
     before = {"old.d1": "old"}
     client._trash_snapshot = mocker.AsyncMock(
-        side_effect=[before, {**before, "a.txt.d2": "tim/a.txt"}]
+        side_effect=[
+            trash_listing(before),
+            trash_listing({**before, "a.txt.d2": "tim/a.txt"}),
+        ]
     )
 
     async def request(method, url, **kwargs):
@@ -258,7 +270,9 @@ def _client(mocker, *, broken: str | None = None, defect: dict | None = None):
             return _response(url, _xml(href, TREE[path], **options), status)
         status = 201 if method == "MOVE" else 204
         return httpx2.Response(
-            status, request=httpx2.Request(method, "http://nc" + url)
+            status,
+            request=httpx2.Request(method, "http://nc" + url),
+            headers=date_header(),
         )
 
     client._make_request = mocker.AsyncMock(side_effect=request)
@@ -786,7 +800,9 @@ async def test_shared_delete_with_a_new_entry_does_not_claim_the_owners_copy(
 async def test_shared_delete_without_a_new_entry_is_not_a_success(mocker, switch_on):
     client = _client(mocker)
     before = {"old.d1": "old"}
-    client._trash_snapshot = mocker.AsyncMock(side_effect=[before, before])
+    client._trash_snapshot = mocker.AsyncMock(
+        side_effect=[trash_listing(before), trash_listing(before)]
+    )
 
     answer = await _trash_via_tool(mocker, client, "tim/a.txt")
 
@@ -804,7 +820,9 @@ async def test_collective_delete_without_a_new_entry_is_not_a_success(mocker):
     try:
         client = _client(mocker)
         before = {"old.d1": "old"}
-        client._trash_snapshot = mocker.AsyncMock(side_effect=[before, before])
+        client._trash_snapshot = mocker.AsyncMock(
+            side_effect=[trash_listing(before), trash_listing(before)]
+        )
         answer = await _trash_via_tool(mocker, client, "c/p.md")
     finally:
         del TREE["c/p.md"], TREE["c"]

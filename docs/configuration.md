@@ -2035,14 +2035,21 @@ before the delete. "Unclear" means anything Nextcloud 34 does not send. The
 guards accept only what it does send, measured on 34.0.4 and read in its
 source:
 
-- a 207 multistatus whose responses hold one href and blocks of one property
-  list and one status;
-- hrefs as absolute paths (never a URL, also not one on this server);
-- status lines `HTTP/1.1 200 OK` or `HTTP/1.1 404 Not Found`, and for a file or
-  folder exactly one block, the 200, with exactly the seven properties asked
-  for;
+- a 207 multistatus labelled `application/xml; charset=utf-8`, UTF-8 with
+  the declaration `<?xml version="1.0"?>` (or none), whose responses hold one
+  href and blocks of one property list and one status;
+- XML as Sabre writes it, checked by the parser: the namespaces `d s oc nc`
+  declared once on the root, no other attribute anywhere, text only in
+  elements without child elements, and no DOCTYPE, entity, comment, CDATA
+  section or processing instruction (a name with `<` or `&` in it arrives
+  escaped and still reads as itself);
+- hrefs as absolute paths (never a URL, also not one on this server) that
+  decode to UTF-8;
+- status lines `HTTP/1.1 200 OK` or `HTTP/1.1 404 Not Found`, one block per
+  status, every property in the 404 block empty, and for a file or folder
+  exactly one block, the 200, with exactly the seven properties asked for;
 - an owner that is a Nextcloud user id (letters, digits, space, `_ . @ - '`, no
-  space at either end);
+  space at either end, at most 64 bytes);
 - a decimal file id;
 - an ETag that is one lower-case hex value in double quotes (no `*`, no list,
   no `W/`);
@@ -2074,29 +2081,69 @@ catches).
 **Sent once.** The DELETE is sent exactly once: no automatic resend after a
 timeout, 5xx, 423 or 429, since the first send may have landed and a resend
 could hit a file that took its place. Any answer but 204 (what Nextcloud 34
-answers; a 200 or a 404 included), an error or no answer is `unclear_delete`,
-and so is a 412 to a folder, which is sent without a condition. The tool is not
+answers; a 200 or a 404 included), an error or no answer is `unclear_delete`.
+A 412 depends on what was sent: to a file, sent with `If-Match`, it is a
+refusal (the file changed, nothing was deleted); to a folder, sent without a
+condition, it says nothing clear and is `unclear_delete`. The tool is not
 marked idempotent: a second call checks and deletes whatever is at the path by
 then, so after an unclear answer look at the path and the trash bin first.
+
+**One at a time, one server second apart.** Nextcloud 34 names a trash entry
+`<name>.d<time>` from the file name and the server's second
+(`Trashbin::getTrashFilename`), and a second delete of the same name in the
+same second reuses that name and replaces the first one's copy in the trash
+bin (measured: two `notes.txt` from different folders deleted in one second
+left one copy and two database rows). So the connector's trash deletes run one
+at a time, from the first look to the confirmation (a call waits at most 30
+seconds for the one before it, then refuses with nothing deleted; a cancelled
+or timed-out call lets go at once). A DELETE is only sent in a later server
+second than the connector's previous trash delete and than any entry in the
+account's trash bin that the same name would collide with. Otherwise it waits
+for the next server second (at most 2 seconds) and checks everything again,
+at most three times, then refuses. The server's second comes from the `Date`
+header of Nextcloud's answers, never from the connector's clock. What remains:
+another client (a person, a sync client, a second connector) deleting a file
+of the same name in the same second, and entries in an owner's trash bin that
+the account cannot see. For deletes in someone else's share the connector
+cannot read the owner's bin, so it relies on the wait between its own deletes,
+which keeps its own calls apart in every bin.
+
+The same goes for a copy or move with `overwrite=true`: replacing a file
+deletes the old one into the trash bin under the same kind of name (measured on
+34.0.4, also with `if_destination_match`, which the switch allows). So such a
+copy or move takes its turn with the trash deletes and goes out in a later
+server second than the connector's last one (and the next trash delete waits
+for a later second than the copy). It reads the server's second from a look at
+the destination first, and refuses with nothing changed if no clear `Date`
+comes back.
 
 This does not promise that nothing is ever deleted for good. Nextcloud can still
 delete permanently in cases no client can see beforehand: an admin-set
 `files_trashbin trashbin_size` smaller than the file, a failed trash database
 write, a server-side encryption error. So the account's trash bin is read again
-afterwards, and `success: true` needs exactly one new entry whose original
-location is the deleted path, as Nextcloud records it: the path in the
-account's files (also inside a received share, under the name and folder it is
-mounted at), compared without edge slashes and in Unicode NFC. Then
-`entry_ids` holds that one entry and `recovery` is `confirmed`. Otherwise the
-answer has `success: false`, no `entry_ids`, and tells the agent to tell the
-user: `none` (no such entry; an entry for another file does not count),
-`ambiguous` (several), `unreadable` (the trash bin could not be read afterwards
-or not strictly: the file was deleted, recovery is not confirmed) or
-`unclear_delete` (the DELETE got an answer other than 204, an error, or none).
+afterwards. There are three kinds of answer. `recovery: confirmed` (`success:
+true`): deleted, and exactly one new entry has the deleted path as its
+original location, as Nextcloud records it (the path in the account's files,
+also inside a received share under the name and folder it is mounted at,
+compared without edge slashes and in Unicode NFC), the same file name, and a
+deletion time between the last look and the listing; no entry that was there
+before changed. Then `entry_ids` holds that one entry. `recovery: absent`
+(`success: true`): a successful no-op, not a deletion: nothing was at the path
+when it was looked at, so no DELETE was sent and nothing was deleted.
+Everything else has `success: false`, no `entry_ids`, and tells the agent to
+tell the user: `none` (no such entry; an entry for another file does not
+count), `ambiguous` (several), `unreadable` (the trash bin could not be read
+afterwards or not strictly, or it contradicts the delete: the file was
+deleted, recovery is not confirmed) or `unclear_delete` (the DELETE got an
+answer other than 204, an error, or none).
 The listing is read as strictly as a look: every block 200 or 404, the bin
-itself once, each entry once and named as Nextcloud names trash entries
-(`<name>.d<time>`), each original location a plain value or a 404 (the entry
-has none), never left out. For a file in someone
+itself once with the four properties asked for in one empty 404 block, each
+entry once with its name, original location and deletion time in the 200
+block (plain, not empty) and its size there or alone in an empty 404 block
+(a folder). Each entry must agree with itself: its id is the name Nextcloud
+gives it (`<name>.d<time>`, shortened in the middle past 250 bytes as
+Nextcloud does), and its original location ends in its name. A listing that
+does not refuses before the delete, and after it means `unreadable`. For a file in someone
 else's share, a new entry in the account's own trash bin is the only sign it
 can see: whether the owner's copy is there cannot be checked from the account,
 and the answer says so. Keep `trashbin_size` unset, and note that the default

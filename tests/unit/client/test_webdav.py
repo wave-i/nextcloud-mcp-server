@@ -1020,7 +1020,10 @@ def _recording_client(base_url: str, requests: list[httpx2.Request]):
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
-        return httpx2.Response(201, headers={"etag": '"new-etag"'})
+        return httpx2.Response(
+            201,
+            headers={"etag": '"new-etag"', "date": "Thu, 01 Jan 1970 00:00:02 GMT"},
+        )
 
     return nextcloud_httpx_client(
         base_url=base_url, transport=httpx2.MockTransport(handler)
@@ -1108,7 +1111,12 @@ async def test_destination_precondition_uri_carries_base_url_subpath(method):
             "a/old.txt", "b/new #1.txt", overwrite=True, if_destination_match="e1"
         )
 
-    (request,) = requests
+    # An overwrite first reads the server's second at the destination.
+    probe, request = requests
+    assert probe.method == "PROPFIND"
+    assert (
+        probe.url.raw_path == b"/cloud/remote.php/dav/files/testuser/b/new%20%231.txt"
+    )
     destination = request.headers["Destination"]
     assert destination == "/cloud/remote.php/dav/files/testuser/b/new%20%231.txt"
     assert request.headers["If"] == f'<{destination}> (["e1"])'
@@ -1547,7 +1555,9 @@ def _move_client(mocker):
     client._principal_discovered = True
     mock_response = AsyncMock()
     mock_response.status_code = 204
-    mock_response.headers = {}
+    # An overwrite first reads the server's second from a Date (it takes its
+    # turn with trash deletes, see move_to_trash); the MOVE/COPY is the last call.
+    mock_response.headers = {"date": "Thu, 01 Jan 1970 00:00:02 GMT"}
     mock_response.raise_for_status = mocker.Mock()
     mock_http_client.request = AsyncMock(return_value=mock_response)
     return client, mock_http_client
@@ -1640,7 +1650,9 @@ async def test_412_with_destination_etag_says_destination_changed(mocker, verb):
     """Without an etag a 412 means 'exists and overwrite is false'; with one it
     means 'changed since you read it'. The messages must not be confused."""
     client, http = _move_client(mocker)
-    response = mocker.Mock(status_code=412)
+    response = mocker.Mock(
+        status_code=412, headers={"date": "Thu, 01 Jan 1970 00:00:02 GMT"}
+    )
     http.request = AsyncMock(
         side_effect=HTTPStatusError("412", request=mocker.Mock(), response=response)
     )
@@ -1661,7 +1673,9 @@ async def test_404_with_destination_etag_is_reported_as_ambiguous(mocker, verb):
     """sabre's getNodeForPath on a missing tagged URI raises NotFound -> 404, so
     a 404 here no longer unambiguously means 'source missing'."""
     client, http = _move_client(mocker)
-    response = mocker.Mock(status_code=404)
+    response = mocker.Mock(
+        status_code=404, headers={"date": "Thu, 01 Jan 1970 00:00:02 GMT"}
+    )
     http.request = AsyncMock(
         side_effect=HTTPStatusError("404", request=mocker.Mock(), response=response)
     )

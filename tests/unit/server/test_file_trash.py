@@ -21,6 +21,7 @@ from nextcloud_mcp_server.config import _DEFAULTS, _reload_config, set_override
 from nextcloud_mcp_server.destructive_tools import check_destructive_switch
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._nc34_answers import server_clock, trash_listing, xml_headers  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
@@ -92,12 +93,12 @@ def _client(
     async def snapshot():
         deleted = [c.args[1] for c in _deletes(client)]
         if not deleted:
-            return before
+            return trash_listing(before)
         if after is not None:
-            return {**before, **after}
+            return trash_listing({**before, **after})
         path = unquote(deleted[0].split("/files/agent/", 1)[1])
         path = path.removeprefix(".Collectives/c/")
-        return {**before, path.rsplit("/", 1)[-1] + ".d2": path}
+        return trash_listing({**before, path.rsplit("/", 1)[-1] + ".d2": path})
 
     client._trash_snapshot = mocker.AsyncMock(side_effect=snapshot)
 
@@ -122,6 +123,7 @@ def _client(
                 207,
                 content=body.replace(b"@HREF@", url.encode()),
                 request=httpx2.Request(method, "http://nc" + url),
+                headers=xml_headers(),
             )
         return mocker.Mock(status_code=204, content=b"")
 

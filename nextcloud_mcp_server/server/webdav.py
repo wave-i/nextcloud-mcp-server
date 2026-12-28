@@ -1695,16 +1695,27 @@ def configure_webdav_tools(mcp: MCPServer):
         still the version that was looked at, a folder is refused if anything
         inside it changed during the checks).
 
+        Nextcloud names a trash entry by file name and server second, and a
+        second delete of the same name in the same second can replace the
+        first one in the trash bin. So deletes run one at a time and each
+        waits for a later server second than the previous one (a second or
+        two at most). If that does not happen within a few seconds it is
+        refused, with nothing deleted.
+
         Nextcloud can still delete for good in cases no client sees
         beforehand (a size limit on the trash bin, a failed database write, an
-        encryption error). So the trash bin is read again afterwards. Success
-        is True only when exactly one new entry has this path as its original
-        location, and entry_ids then holds that one entry. Otherwise (no such
-        entry, several, the trash bin unreadable afterwards, an unclear answer
-        to the delete, also a 404 to the delete itself) success is False,
-        entry_ids is empty, and the message says to tell the user. The delete
-        is sent once. If nothing is at the path when it is looked at, no
-        delete is sent and recovery is absent.
+        encryption error). So the trash bin is read again afterwards. There
+        are three kinds of answer:
+        * recovery confirmed: success is True, it was deleted, and entry_ids
+          holds the one new trash entry with this path, name and time.
+        * recovery absent: success is True, but nothing was deleted, because
+          nothing was at the path when it was looked at. No delete was sent.
+        * anything else (no such entry, several, the trash bin unreadable or
+          contradictory afterwards, an unclear answer to the delete, also a
+          404 to it, or a 412 to a folder): success is False, entry_ids is
+          empty, and the message says to tell the user. A 412 to a file
+          (sent with its version as condition) is a refusal: nothing was
+          deleted. The delete is sent once.
 
         Do not simply call it again after an unclear answer. Look at the path
         and at the trash bin first: a second call checks and deletes whatever
@@ -1754,9 +1765,9 @@ def configure_webdav_tools(mcp: MCPServer):
         elif recovery == "unreadable":
             message = (
                 f"It was deleted from {gone_from}, but your trash bin could not "
-                "be read afterwards, so it could not be confirmed that it can be "
-                "restored: Nextcloud may have deleted it permanently. Tell the "
-                "user."
+                f"be read clearly afterwards ({result.get('detail')}), so it "
+                "could not be confirmed that it can be restored: Nextcloud may "
+                "have deleted it permanently. Tell the user."
             )
         elif recovery == "ambiguous":
             message = (
@@ -1921,6 +1932,9 @@ def configure_webdav_tools(mcp: MCPServer):
         if_destination_match: str | None = None,
     ) -> CopyResourceResponse:
         """Copy a file or directory in NextCloud.
+
+        With overwrite, the file replaced goes into the trash bin, so such a
+        copy runs one at a time with trash deletes and may wait a second.
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and either
         the source or destination path (or one of their ancestor folders)

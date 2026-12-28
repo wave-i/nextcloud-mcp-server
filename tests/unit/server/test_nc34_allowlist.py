@@ -39,6 +39,14 @@ from nextcloud_mcp_server.config import _DEFAULTS, _reload_config, set_override
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 from nextcloud_mcp_server.models.webdav import MoveToTrashResponse
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._nc34_answers import (  # noqa: F401
+    date_header,
+    server_clock,
+    trash_bin_xml,
+    trash_entry_xml,
+    trash_xml,
+    xml_headers,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -97,26 +105,13 @@ def _node_xml(href: str, node: dict[str, str]) -> bytes:
     ).encode()
 
 
-def _row(entry_id: str, location: str | None, status: str = OK) -> str:
-    """One trash entry; ``location`` is raw XML text, None leaves it out."""
-    prop = (
-        ""
-        if location is None
-        else f"<nc:trashbin-original-location>{location}</nc:trashbin-original-location>"
-    )
-    return (
-        f"<d:response><d:href>{TRASH}/{entry_id}</d:href><d:propstat><d:prop>"
-        f"{prop}</d:prop><d:status>{status}</d:status></d:propstat></d:response>"
-    )
+def _row(entry_id: str, location: str | None, status: str = OK, **parts: Any) -> str:
+    """One trash entry; ``location`` is raw XML text, None puts it in a 404."""
+    return trash_entry_xml(entry_id, location, status=status, href=entry_id, **parts)
 
 
 def listing(*rows: str, bin_status: str = GONE) -> bytes:
-    return (
-        f'<?xml version="1.0"?><d:multistatus {NS}><d:response><d:href>{TRASH}/'
-        "</d:href><d:propstat><d:prop><nc:trashbin-original-location/></d:prop>"
-        f"<d:status>{bin_status}</d:status></d:propstat></d:response>"
-        f"{''.join(rows)}</d:multistatus>"
-    ).encode()
+    return trash_xml(*rows, bin_row=trash_bin_xml(bin_status))
 
 
 BEFORE = listing(_row("old.txt.d1", "old.txt"))
@@ -149,8 +144,10 @@ class Dav:
         path = unquote(request.url.path)
         if request.method == "PROPFIND" and path.rstrip("/") == TRASH:
             if request.headers.get("Depth") == "0":
-                return httpx2.Response(207, content=listing())
-            return httpx2.Response(207, content=self.listings.pop(0))
+                return httpx2.Response(207, content=listing(), headers=xml_headers())
+            return httpx2.Response(
+                207, content=self.listings.pop(0), headers=xml_headers()
+            )
         if request.method == "PROPFIND":
             name = path[len(FILES) :].rstrip("/")
             self.looks[name] = self.looks.get(name, 0) + 1
@@ -158,14 +155,16 @@ class Dav:
             if self.looks[name] > 1 and name in self.later:
                 node = self.later[name]
             if node is None:
-                return httpx2.Response(404)
+                return httpx2.Response(404, headers=date_header())
             return httpx2.Response(
-                207, content=_node_xml(request.url.raw_path.decode(), node)
+                207,
+                content=_node_xml(request.url.raw_path.decode(), node),
+                headers=xml_headers(),
             )
         if request.method in self.sent:
             self.sent[request.method].append(path)
             status = self.move if request.method == "MOVE" else self.delete
-            return httpx2.Response(status)
+            return httpx2.Response(status, headers=date_header())
         raise AssertionError(f"unexpected {request.method} {path}")
 
 
@@ -537,18 +536,30 @@ async def test_a_good_match_beside_a_nested_one_confirms_nothing(mocker):
     assert result["entry_ids"] == []
 
 
-async def test_a_404_location_is_the_normal_absent_property(mocker):
+async def test_an_entry_without_a_location_refuses_the_first_listing(mocker):
+    # Nextcloud 34 lists every entry's location in the 200 block.
+    first = listing(_row("old.txt.d1", "old.txt"), _row("x.d1", None))
+    dav = Dav(listings=[first])
+
+    with pytest.raises(FileTrashUnavailableError, match="leaves out"):
+        await _client(mocker, dav).move_to_trash("notes.txt")
+
+    assert dav.sent["DELETE"] == []
+
+
+async def test_an_entry_without_a_location_after_the_delete_confirms_nothing(mocker):
     after = listing(
         _row("old.txt.d1", "old.txt"),
-        _row("x.d4", "", status=GONE),
-        _row("notes.txt.d5", "notes.txt"),
+        _row("x.d2", None),
+        _row("notes.txt.d2", "notes.txt"),
     )
     dav = Dav(listings=[BEFORE, after])
 
     result = await _client(mocker, dav).move_to_trash("notes.txt")
 
-    assert result["recovery"] == "confirmed"
-    assert result["entry_ids"] == ["notes.txt.d5"]
+    assert result["recovery"] == "unreadable"
+    assert result["entry_ids"] == []
+    assert len(dav.sent["DELETE"]) == 1
 
 
 # --- 5. a folder that changed between the looks ------------------------------
@@ -698,7 +709,8 @@ async def test_a_name_with_an_escaped_bang_is_still_read(mocker):
     # only raw markup is refused.
     name = "a <!b.txt"
     after = listing(
-        _row("old.txt.d1", "old.txt"), _row(quote("a <!b.txt.d5"), "a &lt;!b.txt")
+        _row("old.txt.d1", "old.txt"),
+        _row(quote("a <!b.txt.d2"), "a &lt;!b.txt", filename="a &lt;!b.txt"),
     )
     dav = Dav(first={name: {**FILE, "id": "14"}}, listings=[BEFORE, after])
 
@@ -706,7 +718,7 @@ async def test_a_name_with_an_escaped_bang_is_still_read(mocker):
 
     assert b"&lt;!" in after
     assert result["recovery"] == "confirmed"
-    assert result["entry_ids"] == ["a <!b.txt.d5"]
+    assert result["entry_ids"] == ["a <!b.txt.d2"]
 
 
 @pytest.mark.parametrize("raw", SHAPES.values(), ids=SHAPES.keys())

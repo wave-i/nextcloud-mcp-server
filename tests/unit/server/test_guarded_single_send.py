@@ -25,6 +25,14 @@ from nextcloud_client.webdav import (
     WebDAVClient,
 )
 
+from tests.unit._nc34_answers import (  # noqa: F401
+    date_header,
+    server_clock,
+    trash_entry_xml,
+    trash_xml,
+    xml_headers,
+)
+
 pytestmark = pytest.mark.unit
 
 FILES = "/remote.php/dav/files/dot/"
@@ -56,18 +64,7 @@ def _node(href: str, node: tuple[str, str, str, str]) -> bytes:
 
 
 def _listing(entries: dict[str, str]) -> bytes:
-    rows = "".join(
-        f"<d:response><d:href>{TRASH}/{entry_id}</d:href><d:propstat><d:prop>"
-        f"<nc:trashbin-original-location>{location}</nc:trashbin-original-location>"
-        "</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        for entry_id, location in entries.items()
-    )
-    return (
-        f'<?xml version="1.0"?><d:multistatus {NS}><d:response><d:href>{TRASH}/'
-        "</d:href><d:propstat><d:prop><nc:trashbin-original-location/></d:prop>"
-        "<d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>"
-        f"{rows}</d:multistatus>"
-    ).encode()
+    return trash_xml(*(trash_entry_xml(i, loc) for i, loc in entries.items()))
 
 
 class Server:
@@ -84,26 +81,30 @@ class Server:
         path = unquote(request.url.path)
         if request.method == "PROPFIND" and path.rstrip("/") == TRASH:
             if request.headers.get("Depth") == "0":
-                return httpx2.Response(207, content=_listing({}))
+                return httpx2.Response(207, content=_listing({}), headers=xml_headers())
             self.listings += 1
             if self.listings == 1:
-                return httpx2.Response(207, content=_listing({"old.d1": "old"}))
+                return httpx2.Response(
+                    207, content=_listing({"old.d1": "old"}), headers=xml_headers()
+                )
             if isinstance(self.after, Exception):
                 raise self.after
-            return httpx2.Response(207, content=self.after)
+            return httpx2.Response(207, content=self.after, headers=xml_headers())
         if request.method == "PROPFIND":
             node = NODES.get(path[len(FILES) :].rstrip("/"))
             if node is None:
-                return httpx2.Response(404)
+                return httpx2.Response(404, headers=date_header())
             return httpx2.Response(
-                207, content=_node(request.url.raw_path.decode(), node)
+                207,
+                content=_node(request.url.raw_path.decode(), node),
+                headers=xml_headers(),
             )
         if request.method == self.verb:
             self.sent += 1
             outcome = self.outcomes.pop(0) if self.outcomes else 500
             if isinstance(outcome, type) and issubclass(outcome, Exception):
                 raise outcome("lost", request=request)
-            return httpx2.Response(outcome)
+            return httpx2.Response(outcome, headers=date_header())
         raise AssertionError(f"unexpected {request.method} {path}")
 
 

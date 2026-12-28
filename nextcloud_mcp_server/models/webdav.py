@@ -480,12 +480,15 @@ class MoveToTrashResponse(BaseResponse):
     ] = Field(
         None,
         description=(
-            "absent: nothing was at the path when it was looked at, no delete "
-            "was sent. confirmed: exactly one new entry in this account's "
-            "trash has this path as its original location. none: no such "
-            "entry. ambiguous: several. unreadable: the trash could not be read "
-            "afterwards. unclear_delete: the delete got an unclear answer or "
-            "none (a 404 to the delete itself included)"
+            "absent: a successful no-op, nothing was at the path when it was "
+            "looked at, no delete was sent, nothing was deleted. confirmed: "
+            "deleted, and exactly one new entry in this account's trash has "
+            "this path as its original location, this name and a deletion time "
+            "of this delete. none: deleted, no such entry. ambiguous: several. "
+            "unreadable: deleted, the trash could not be read clearly afterwards "
+            "or an entry in it changed. unclear_delete: the delete got an "
+            "unclear answer or none (a 404 to it, or a 412 to a folder, "
+            "included)"
         ),
     )
     entry_ids: list[str] = Field(

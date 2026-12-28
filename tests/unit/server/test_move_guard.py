@@ -21,6 +21,7 @@ from nextcloud_mcp_server.config import _DEFAULTS, _reload_config, set_override
 from nextcloud_mcp_server.destructive_tools import blocked_call_reason
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._nc34_answers import server_clock  # noqa: F401
 
 pytestmark = pytest.mark.unit
 

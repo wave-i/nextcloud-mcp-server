@@ -32,6 +32,7 @@ from nextcloud_mcp_server.observability.logging_config import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_call_tool_outcomes
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._nc34_answers import server_clock  # noqa: F401
 
 pytestmark = pytest.mark.unit
 
