@@ -936,7 +936,7 @@ class CalendarClient:
             max_attempts: Maximum polling attempts (default: 40)
             initial_delay_ms: Initial delay between attempts in ms (default: 100ms)
         """
-        logger.info("Waiting for calendar '%s' to propagate...", calendar_name)
+        logger.info("Waiting for a new calendar to propagate...")
         delay_ms = initial_delay_ms
 
         for attempt in range(max_attempts):
@@ -1264,8 +1264,7 @@ class CalendarClient:
             # Leaves a trace when a cap bites -- notably BULK_EVENT_LIMIT, whose
             # callers have no ``truncated`` field to report it through.
             logger.info(
-                "Calendar %s: %d events matched, keeping the earliest %d",
-                calendar_name,
+                "Calendar search: %d events matched, keeping the earliest %d",
                 len(result),
                 limit,
             )

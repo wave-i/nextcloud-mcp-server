@@ -2111,10 +2111,15 @@ answered with anything but 201 (a 204 would mean the destination existed despite
 `Overwrite: F`, a 207 that part of a folder moved), an error or no answer has
 `success: false` and asks the agent to check both paths and tell the user.
 
-Neither operation logs a path, a file name or a raw exception text. Note that
-the MCP SDK logs the message of every failed tool call at INFO
-(`mcp.server.mcpserver.server`), and refusal messages name the path for the
-agent; raise that logger to WARNING where file names must stay out of the log.
+Neither operation logs a path, a file name or a raw exception text. Refusal
+messages name the path for the agent only: the MCP SDK would log the message of
+every failed tool call at INFO, so the server holds its logger
+(`mcp.server.mcpserver.server`) at WARNING; unexpected exceptions still log at
+ERROR, and the `tool call <name> <outcome>` line still records every call. The
+shared transport's retry and failure warnings name the method, the client and
+the status, never the URL. With `LOG_FORMAT=json` that call line carries the
+tool's arguments (paths, titles) as a field by design; with the default text
+format it does not.
 
 `nc_webdav_copy_resource` keeps its rule from above: `overwrite=true` needs
 `if_destination_match`, which then replaces that exact version of the

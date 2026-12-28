@@ -1012,8 +1012,7 @@ def configure_webdav_tools(mcp: MCPServer):
                     )
                     try:
                         logger.info(
-                            "Parsing document %r of type %r (mode=%s)",
-                            path,
+                            "Parsing a document of type %r (mode=%s)",
                             content_type,
                             parse_document,
                         )

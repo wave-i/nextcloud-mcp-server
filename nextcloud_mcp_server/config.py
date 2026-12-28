@@ -1144,6 +1144,12 @@ LOGGING_CONFIG = {
             "level": "INFO",
             "propagate": False,
         },
+        # The MCP SDK logs the text of every refused tool call at INFO
+        # ("Tool %r failed: %r"), and refusals name the user's paths, pages
+        # and titles. WARNING keeps unexpected exceptions (ERROR) and drops
+        # that text; our own "tool call <name> <outcome>" line still
+        # records every call.
+        "mcp.server.mcpserver.server": {"level": "WARNING"},
         "uvicorn.error": {
             "handlers": ["default"],
             "level": "INFO",

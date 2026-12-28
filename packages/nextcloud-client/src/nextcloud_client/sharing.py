@@ -187,10 +187,9 @@ class SharingClient(BaseNextcloudClient):
             )
 
         logger.info(
-            "Created share %s: %s -> %s (type=%s, permissions=%s)",
+            # No path, no recipient: log lines must not name the user's files.
+            "Created share %s (type=%s, permissions=%s)",
             share_data["id"],
-            path,
-            share_with,
             share_type,
             permissions,
         )
@@ -250,9 +249,8 @@ class SharingClient(BaseNextcloudClient):
             )
 
         logger.info(
-            "Created public link %s: %s (permissions=%s, expire_date=%s)",
+            "Created public link %s (permissions=%s, expire_date=%s)",
             share_data["id"],
-            path,
             permissions,
             expire_date,
         )

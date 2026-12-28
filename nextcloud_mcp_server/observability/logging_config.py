@@ -321,8 +321,10 @@ def configure_component_loggers(default_level: str = "INFO") -> None:
         "uvicorn": "INFO",
         "uvicorn.access": "INFO",
         "uvicorn.error": "INFO",
-        # MCP framework
+        # MCP framework. Its server logger stays at WARNING: at INFO it logs
+        # the text of every refused tool call, which names the user's files.
         "mcp": "INFO",
+        "mcp.server.mcpserver.server": "WARNING",
         # OpenTelemetry (less verbose)
         "opentelemetry": "WARNING",
     }
@@ -475,5 +477,11 @@ def get_uvicorn_logging_config(
                 "level": "WARNING",
                 "propagate": False,
             },
+            # The MCP SDK logs the text of every refused tool call at INFO
+            # ("Tool %r failed: %r"), and refusals name the user's paths, pages
+            # and titles. WARNING keeps unexpected exceptions (ERROR) and drops
+            # that text; our own "tool call <name> <outcome>" line still
+            # records every call.
+            "mcp.server.mcpserver.server": {"level": "WARNING"},
         },
     }

@@ -86,7 +86,7 @@ async def write_through_editor_lock(
                     "not release the editor's lock. Nothing was written. Close it "
                     "in Nextcloud and try again."
                 )
-            logger.info("Released the Text editor lock on %s", path)
+            logger.info("Released the Text editor lock on a file")
             # Releasing changes the etag: read again, and check again.
             current, _, fresh_etag = await webdav.read_file(path)
             if content_hash(current) != expected_hash:

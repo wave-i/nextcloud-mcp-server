@@ -290,6 +290,24 @@ def _describe_error(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _log_error(error: BaseException) -> str:
+    """An error for a log line: the status or the type, never the URL.
+
+    An HTTP error's text carries the request URL, and so the user's paths,
+    page names and titles; log lines go to readers and retention other than
+    Nextcloud's. The exceptions themselves keep their full text.
+    """
+    if isinstance(error, HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return type(error).__name__
+
+
+def _log_label(method: str | None, app: str | None) -> str:
+    """What a log line names instead of the URL: the method and the client."""
+    label = method or "request"
+    return f"{label} ({app})" if app else label
+
+
 class RetriesExhaustedHTTPError(HTTPStatusError):
     """A retryable HTTP status persisted until the 5xx budget or deadline ran out.
 
@@ -342,6 +360,8 @@ class ServerErrorRetryBudget:
 
     def __init__(self, *, operation: str, app: str | None = None):
         self.operation = operation
+        # The operation holds the URL; log lines name only method and client.
+        self.label = _log_label(operation.split(" ", 1)[0] or None, app)
         self.app = app
         #: Sends made, 429/423 retries included; reported in the error.
         self.attempts = 0
@@ -372,13 +392,13 @@ class ServerErrorRetryBudget:
         """
         self.failures += 1
         if self.failures >= SERVER_ERROR_MAX_ATTEMPTS:
-            logger.warning("%s: all %s attempts failed", self.operation, self.attempts)
+            logger.warning("%s: all %s attempts failed", self.label, self.attempts)
             raise self.exhausted_error(error) from error
         delay = _server_error_backoff(self.failures)
         if self._deadline is None or _monotonic() + delay > self._deadline:
             logger.warning(
                 "%s: retry deadline of %ss reached after %s attempt(s)",
-                self.operation,
+                self.label,
                 SERVER_ERROR_RETRY_DEADLINE_SECONDS,
                 self.attempts,
             )
@@ -386,8 +406,8 @@ class ServerErrorRetryBudget:
         reason = "5xx" if isinstance(error, HTTPStatusError) else "transport"
         logger.warning(
             "%s failed with %s, retrying in %.2fs (attempt %s of %s)",
-            self.operation,
-            _describe_error(error),
+            self.label,
+            _log_error(error),
             delay,
             self.failures,
             SERVER_ERROR_MAX_ATTEMPTS,
@@ -468,6 +488,7 @@ def retry_on_429(func):
         budget = kwargs.pop("retry_budget", None)
         if kwargs.pop("send_once", False):
             return await func(*args, **kwargs)
+        app_name = getattr(args[0], "app_name", None) if args else None
         if budget is None:
             app = getattr(args[0], "app_name", None) if args else None
             budget = ServerErrorRetryBudget(operation=operation, app=app)
@@ -521,9 +542,9 @@ def retry_on_429(func):
                 elif e.response.status_code == codes.LOCKED:
                     if lock_retries >= LOCK_MAX_RETRIES:
                         logger.warning(
-                            "423 Locked persisted after %s retries: %s",
+                            "%s: 423 Locked persisted after %s retries",
+                            _log_label(method, app_name),
                             lock_retries,
-                            e,
                         )
                         raise
                     lock_retries += 1
@@ -534,11 +555,11 @@ def retry_on_429(func):
                     # wait that never happened.
                     delay = _lock_backoff(lock_retries)
                     logger.warning(
-                        "423 Locked, retrying in %.2fs (attempt %s of %s): %s",
+                        "%s: 423 Locked, retrying in %.2fs (attempt %s of %s)",
+                        _log_label(method, app_name),
                         delay,
                         lock_retries,
                         LOCK_MAX_RETRIES,
-                        e,
                     )
                     if len(args) > 0 and hasattr(args[0], "app_name"):
                         instrumentation.hooks.on_api_retry(
@@ -557,9 +578,9 @@ def retry_on_429(func):
                     raise
                 else:
                     logger.warning(
-                        "HTTPStatusError %s: %s, Number of attempts: %s",
+                        "%s answered HTTP %s, Number of attempts: %s",
+                        _log_label(method, app_name),
                         e.response.status_code,
-                        e,
                         retries,
                     )
                     raise
@@ -569,9 +590,9 @@ def retry_on_429(func):
                     await budget.wait_or_raise(e)
                     continue
                 logger.warning(
-                    "RequestError %s: %s, Number of attempts: %s",
-                    e.request.url,
-                    e,
+                    "%s failed with %s, Number of attempts: %s",
+                    _log_label(method, app_name),
+                    _log_error(e),
                     retries,
                 )
                 raise
@@ -652,7 +673,10 @@ class BaseNextcloudClient(ABC):
             self._principal_id = principal_id
             self._principal_discovered = True
         except (HTTPError, ET.ParseError, ValueError) as e:
-            logger.warning("DAV principal discovery failed; using username path: %s", e)
+            logger.warning(
+                "DAV principal discovery failed; using username path: %s",
+                _log_error(e),
+            )
 
     def _principal_or_username(self) -> str:
         """Return the discovered DAV principal id, falling back to username."""
