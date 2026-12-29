@@ -905,7 +905,10 @@ async def test_a_long_name_shortened_as_nextcloud_does_confirms(mocker):
 
 async def test_an_nfd_name_confirms_its_nfc_entry(mocker):
     nfd = "Gru\u0308ße.txt"
-    nc = Nextcloud({"": ROOT, nfd: _file("9", "nfd")})
+    # Nextcloud 34 keeps the name in NFC (an NFD upload lands under its NFC
+    # name; an NFD-only name on disk is not indexed), and the connector asks
+    # for it in that form.
+    nc = Nextcloud({"": ROOT, "Grüße.txt": _file("9", "nfd")})
     real_delete = nc.__call__
 
     async def nfc_store(request: httpx2.Request) -> httpx2.Response:

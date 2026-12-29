@@ -4498,7 +4498,10 @@ class WebDAVClient(BaseNextcloudClient):
         DELETE was sent and nothing was deleted.
         """
         await self._ensure_principal_id()
-        target = _clean_dav_path(path)
+        # Nextcloud stores and serves a name only in NFC (an NFD upload lands
+        # under its NFC name; a name on disk in NFD only is not indexed), so
+        # the notes, the requests and every comparison carry that one form.
+        target = unicodedata.normalize("NFC", _clean_dav_path(path))
         if not target:
             raise FileTrashUnavailableError("an empty path names the whole home folder")
         state = await _take_trash_turn()
@@ -4818,8 +4821,9 @@ class WebDAVClient(BaseNextcloudClient):
         same ETag (the file id does not count: Sabre compares the ETag only;
         another ETag or no file makes a late arrival fail with 412 or 404);
         for a folder, sent without a condition, any folder. The notes are
-        grouped by path, each path is read once, and that one answer is
-        compared with every note of that path: any match refuses.
+        grouped by path (in NFC: one file under two spellings is one path),
+        each path is read once, and that one answer is compared with every
+        note of that path: any match refuses.
 
         With ``target`` (the path about to be deleted) and ``first`` (what
         the first look found there) these are the last reads before the
@@ -4840,9 +4844,12 @@ class WebDAVClient(BaseNextcloudClient):
         through. Returns whether there were notes.
         """
         notes = state.pending.get(self.username, {}).get(_trash_key(name), [])
+        # Grouped by the path's NFC form: one file under two spellings is one
+        # group, read once.
         by_path: Dict[str, list[_Pending]] = {}
         for pending in notes:
-            by_path.setdefault(pending.path, []).append(pending)
+            key = unicodedata.normalize("NFC", pending.path)
+            by_path.setdefault(key, []).append(pending)
 
         def held(pending: "_Pending", unclear: str = "") -> FileTrashUnavailableError:
             return FileTrashUnavailableError(

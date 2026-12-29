@@ -2132,8 +2132,9 @@ still land: for a file (sent with `If-Match` on its ETag) while the path holds
 that ETag, whatever its file id (Nextcloud compares the ETag only, so another
 file with the old ETag would still be deleted); for a folder while one is there.
 That look is made first and again as the last reads before the next DELETE of
-that name: each path with a note is read once, and that one answer is compared
-with every note of that path (two lost deletes of one path at two versions are
+that name: each path with a note is read once (in NFC, the one form Nextcloud
+stores a name in, so one file under two spellings is one path), and that one
+answer is compared with every note of that path (two lost deletes of one path at two versions are
 both checked against the same read). The path about to be deleted is read last,
 and must still be exactly what the first look found (file id, ETag, mount,
 owner, permissions, kind) and match none of its own notes; nothing is read after
