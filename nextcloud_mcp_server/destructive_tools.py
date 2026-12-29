@@ -559,6 +559,14 @@ def move_refusal(reason: str) -> ToolError:
     )
 
 
+def copy_refusal(reason: str) -> ToolError:
+    """The error for a guarded copy that must not go out yet."""
+    return ToolError(
+        f"nc_webdav_copy_resource: refused on this server because {_KEY} is "
+        f"set: {reason} Nothing was copied."
+    )
+
+
 def attendee_update_refusal(reason: str) -> ToolError:
     """The error for updating an event whose attendees Nextcloud would mail."""
     return ToolError(

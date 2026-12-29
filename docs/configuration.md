@@ -1944,7 +1944,7 @@ The switch also refuses `nc_webdav_write_file` with `if_match="*"`, which
 replaces a file without checking which version it replaces. A write with the
 etag from an earlier read stays available.
 
-A move or copy never replaces anything while the switch is on:
+A move or copy of this connector never replaces anything while the switch is on:
 `nc_webdav_move_resource` and `nc_webdav_copy_resource` refuse `overwrite=True`
 and `if_destination_match` before anything is sent, for files and folders, with
 or without the destination's etag. Moving or copying to a free name stays
@@ -1955,7 +1955,21 @@ another name, or ask the user whether the old one should go to the trash first.
 A copy is sent only once while the switch is on (a move already is). After a
 5xx or no answer it is reported as unclear, with the advice to look at the
 destination: a gateway's 502, 503 or 504 does not prove Nextcloud did nothing,
-and a second try would meet the copy the first one made.
+and a second try would meet the copy the first one made. Only a 201 counts as a
+new copy: any other 2xx (a 204 means something was replaced, a 207 that part of
+a folder was copied) is unclear in the same way.
+
+Nextcloud checks that the destination is free before it takes its lock, so two
+writes of one new name in the same moment could both pass the check and the
+second replace the first. So the connector's copies and moves take turns (a
+call waits at most 30 seconds for the one before it, then refuses with nothing
+sent). A copy or move without a clear answer may still be carried out later:
+its destination is noted per Nextcloud user, and another copy or move to it, or
+to a path inside or above it, is refused until a look shows something there
+(then the usual refusal applies); the refusal says to choose another name. The
+note lives in memory, like the one for deletes below. "Never replaces" covers
+the connector's own calls only: another client writing the same new name in
+the same moment is not covered.
 Editing an existing file with `nc_webdav_write_file` (with its etag) is not
 affected.
 
@@ -2097,19 +2111,27 @@ condition, it says nothing clear and is `unclear_delete`. The tool is not
 marked idempotent: a second call checks and deletes whatever is at the path by
 then, so after an unclear answer look at the path and the trash bin first.
 
-**A send without an answer holds back what it could collide with.** A
-DELETE that went out and got no answer (a timeout, a broken
-connection, a cancelled call), or got a 5xx (a gateway in front of Nextcloud
-answers 502 or 504 while Nextcloud may still be working on it), may still be
-carried out by Nextcloud later. The
+**A send without a clear answer holds back what it could collide with.** Only
+a 204 says a DELETE is done, and only a 4xx (a 404 or a 423 included) that it
+was not carried out. A DELETE that went out and got no answer (a timeout, a
+broken connection, a cancelled call), or any other answer (a 202, a gateway's
+502 or 504 while Nextcloud may still be working on it), may still be carried
+out by Nextcloud later. The
 connector notes it, and refuses every further trash delete of that Nextcloud
 user whose trash name could be the same (the same file name, or one that
-Nextcloud shortens to the same name), until a look shows the lost one can no
-longer land: the path is gone, or, for a file (sent with its version as
-condition), another file or another version is there. Deletes of other names
+Nextcloud shortens to the same name) while a look shows the lost one could
+still land: for a file (sent with `If-Match` on its ETag) while the path holds
+that ETag, whatever its file id (Nextcloud compares the ETag only, so another
+file with the old ETag would still be deleted); for a folder while one is there.
+That look is made first and again as the last step before the next DELETE of
+that name. It only lets that delete go on: the note stays until such a DELETE
+went out right after the look and was answered, since a path that was gone or
+changed may come back. A call that is refused, or finds nothing at its own
+path, keeps it. A version that comes back after that last look can still let
+the old request through. Deletes of other names
 go ahead: they cannot displace each other in the trash bin, and if one of them
-gets no answer too, it is noted beside the first, under its own name. Each
-clears on its own. Once one is clear,
+gets no clear answer too, it is noted beside the first, under its own name.
+Once a lost one can no longer land,
 the time of the lost delete counts as unclear, so the next delete waits past
 the second of a fresh trash listing (the file can be gone before its trash
 entry is written). A folder is sent without a condition, so for a folder only
@@ -2215,8 +2237,11 @@ Nextcloud Files app. Nothing needs to be deleted for good: the two entries may
 simply stay until Nextcloud's trash retention removes them, and deleting works
 again then (with `trashbin_retention_obligation` set to `30, 30`, after 30
 days; with the default `auto`, only once space runs low after 30 days). The refusal says so without naming the file; any
-other unclear listing only asks a person to look at Deleted files. `nc_webdav_restore_from_trash` refuses such an id with
-nothing sent.
+other unclear listing only asks a person to look at Deleted files.
+`nc_webdav_restore_from_trash` reads the listing as strictly as a delete does:
+an id named twice, or any entry with a missing, malformed or contradicting href
+or value, refuses the restore with nothing sent. `nc_webdav_list_trash` stays
+tolerant and leaves out an entry it cannot read.
 
 For a file in someone
 else's share, a new entry in the account's own trash bin is the only sign it

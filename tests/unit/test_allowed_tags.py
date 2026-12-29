@@ -528,6 +528,8 @@ async def test_trash_lists_and_restores_only_allowed_entries(
     assert [e.id for e in listed.items] == ["t1"]
     assert DENIED not in listed.model_dump_json()
 
+    entries = {item["id"]: item for item in client.webdav.list_trash.return_value}
+    client.webdav.trash_entry.side_effect = entries.get
     with pytest.raises(ToolError) as denied:
         await webdav_tools["nc_webdav_restore_from_trash"](entry_id="t2", ctx=CTX)
     with pytest.raises(ToolError) as unknown:

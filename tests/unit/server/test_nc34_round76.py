@@ -449,9 +449,11 @@ async def test_list_trash_skips_an_entry_with_a_broken_href(mocker):
 
 
 async def test_a_restore_by_an_id_of_two_entries_sends_nothing(mocker, switch_on):  # noqa: F811
-    entry = {"id": "x.md.d1", "original_location": "x.md", "filename": "x.md"}
-    webdav = mocker.MagicMock()
-    webdav.list_trash = mocker.AsyncMock(return_value=[entry, dict(entry)])
+    # The bin lists x.md.d1 twice: the strict reading refuses the listing.
+    nc = Nextcloud({"": ROOT})
+    row = trash_entry_xml("x.md.d1", "x.md", filename="x.md", deleted="1")
+    nc.raw_listing = lambda nc: trash_xml(row, row)
+    webdav = _client(mocker, nc)
     webdav.restore_from_trash = mocker.AsyncMock()
     mcp = _server(mocker, webdav)
 

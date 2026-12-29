@@ -151,12 +151,15 @@ class Nextcloud:
             target = unquote(httpx2.URL(request.headers["Destination"]).path)
             target = target[len(FILES) :].rstrip("/")
             self.log.append(f"copy {name} -> {target}")
-            if target in self.files:
+            replaced = target in self.files
+            if replaced:
                 if request.headers.get("Overwrite") != "T":
                     return httpx2.Response(412, headers=date_header())
                 self._to_trash(target)
             self.files[target] = {**self.files[name]}
-            return httpx2.Response(204, headers=date_header())
+            # Measured on Nextcloud 34: 201 for a new destination, 204 when
+            # one was replaced.
+            return httpx2.Response(204 if replaced else 201, headers=date_header())
         if request.method == "DELETE":
             self.log.append(f"delete {name}")
             if self.hold_delete is not None:

@@ -104,11 +104,11 @@ async def test_lost_deletes_of_two_users_are_kept_apart(mocker):
     )
     other._ensure_principal_id = mocker.AsyncMock()
 
-    other._mark_pending(_trash_state(), _Pending("B/y.txt", "9", '"9"', True))
+    other._mark_pending(_trash_state(), _Pending("B/y.txt", '"9"', True))
 
     assert _trash_state().pending == {
-        "dot": {_trash_key("x.txt"): _Pending("A/x.txt", "40", '"40aa"', True)},
-        "someone": {_trash_key("y.txt"): _Pending("B/y.txt", "9", '"9"', True)},
+        "dot": {_trash_key("x.txt"): [_Pending("A/x.txt", '"40aa"', True)]},
+        "someone": {_trash_key("y.txt"): [_Pending("B/y.txt", '"9"', True)]},
     }
     # someone has no unclear x.txt: nothing to look at, nothing held.
     await other._settle_pending(_trash_state(), "x.txt")

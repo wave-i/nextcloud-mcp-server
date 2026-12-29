@@ -32,6 +32,7 @@ from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.config import cfg_bool, get_settings
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.destructive_tools import (
+    copy_refusal,
     destructive_tools_disabled,
     move_refusal,
 )
@@ -1873,7 +1874,9 @@ def configure_webdav_tools(mcp: MCPServer):
         fine, for files and folders alike. The move is sent once. If
         Nextcloud's answer to it is unclear (not 201, an error, no answer),
         success is False and the message says to check both paths and tell
-        the user.
+        the user. Moves and copies of this server take turns, and after an
+        unclear one another move or copy to that name, or inside or above
+        it, is refused until it is there: choose another name.
         """
         client = await get_client(ctx)
 
@@ -1945,9 +1948,12 @@ def configure_webdav_tools(mcp: MCPServer):
         refused before anything is sent. If a file with that name is already
         there, choose another name, or ask the user whether the old one should
         go to the trash first.
-        The copy is then sent only once: after a 5xx or no answer the result
-        is unclear (``success`` False) and says to look at the destination,
-        since the copy may have been made.
+        The copy is then sent only once: after a 5xx, no answer or any answer
+        but 201 the result is unclear (``success`` False) and says to look at
+        the destination, since the copy may have been made. Copies and moves
+        of this server then take turns, and after an unclear one another copy
+        or move to that name, or inside or above it, is refused until it is
+        there: choose another name.
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and either
         the source or destination path (or one of their ancestor folders)
@@ -1993,15 +1999,22 @@ def configure_webdav_tools(mcp: MCPServer):
         policy.check_contents(destination_path)
 
         switched = destructive_tools_disabled()
-        result = await client.webdav.copy_resource(
-            source_path,
-            destination_path,
-            overwrite,
-            if_destination_match=if_destination_match,
-            # With the switch nothing may be sent twice: a resend after a
-            # gateway's 5xx would meet our own copy and read as "already there".
-            send_once=switched,
-        )
+        if switched:
+            # Overwrite and if_destination_match are refused before this
+            # (blocked_call_reason). Sent once (a resend after a gateway's 5xx
+            # would meet our own copy and read as "already there"), one at a
+            # time, and only a 201 is a new copy.
+            try:
+                result = await client.webdav.guarded_copy(source_path, destination_path)
+            except MoveRefusedError as e:
+                raise copy_refusal(str(e)) from e
+        else:
+            result = await client.webdav.copy_resource(
+                source_path,
+                destination_path,
+                overwrite,
+                if_destination_match=if_destination_match,
+            )
         status_code = result.get("status_code")
         message = result.get("message")
         unclear = bool(result.get("unclear"))
@@ -2446,25 +2459,23 @@ def configure_webdav_tools(mcp: MCPServer):
 
         # Resolve the entry first so a bad id fails as a refusal, not a DAV
         # error, and nothing is restored into an excluded folder (see the
-        # directly-tagged caveat in nc_webdav_list_trash).
-        entries = await client.webdav.list_trash()
-        matching = [e for e in entries if e.get("id") == entry_id]
-        no_entry = ToolError(f"No trash entry with id {entry_id!r}")
-        if not matching:
-            raise no_entry
-        if len(matching) > 1:
-            # Nextcloud lists two entries under one id when two items of one
-            # name were deleted in the same second (two collectives, or a
-            # collective and the own files), and its restore by that id takes
-            # whichever trash answers first. Nothing is sent.
+        # directly-tagged caveat in nc_webdav_list_trash). Read strictly, as
+        # before a delete: Nextcloud lists two entries under one id when two
+        # items of one name were deleted in the same second (two collectives,
+        # or a collective and the own files), and its restore by that id
+        # takes whichever trash answers first. Nothing is sent then.
+        try:
+            match = await client.webdav.trash_entry(entry_id)
+        except FileTrashUnavailableError as e:
             raise ToolError(
-                f"Refused: more than one trash entry has the id {entry_id!r}, so "
-                "it is unclear which one a restore would bring back. Nothing was "
-                "restored. A person has to look at Deleted files in the Nextcloud "
-                "Files app. Nothing needs to be deleted for good: the entries may "
-                "stay until Nextcloud's trash retention removes them."
-            )
-        match = matching[0]
+                f"Refused: {e}. Nothing was restored. A person has to look at "
+                "Deleted files in the Nextcloud Files app. Nothing needs to be "
+                "deleted for good: the entries may stay until Nextcloud's trash "
+                "retention removes them."
+            ) from e
+        no_entry = ToolError(f"No trash entry with id {entry_id!r}")
+        if match is None:
+            raise no_entry
 
         policy = await _access_policy(client)
         original = match.get("original_location") or ""
