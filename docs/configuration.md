@@ -1968,8 +1968,11 @@ its destination is noted per Nextcloud user, and another copy or move to it, or
 to a path inside or above it, is refused until a look shows something there
 (then the usual refusal applies); the refusal says to choose another name. A
 call that is cancelled or fails after its request went out is noted the same
-way; a refusal, a clear 4xx answer or a request that never reached Nextcloud is
-not. The note lives in memory, like the one for deletes below. "Never replaces"
+way; a refusal, a clear 4xx answer to a copy or a request that never reached
+Nextcloud is not. A move is more cautious: Nextcloud's answer to it is clear
+only as 201 (moved) or 412 (refused, nothing moved, so nothing is noted); any
+other answer, a 403 or a 423 included, counts as unclear and holds the
+destination until something shows there. The note lives in memory, like the one for deletes below. "Never replaces"
 covers the connector's own copies and moves among each other; anything else that
 writes the same new name in the same moment, another tool of this connector
 included, is not covered. A lost copy of a folder shows at its destination while
@@ -2128,8 +2131,13 @@ Nextcloud shortens to the same name) while a look shows the lost one could
 still land: for a file (sent with `If-Match` on its ETag) while the path holds
 that ETag, whatever its file id (Nextcloud compares the ETag only, so another
 file with the old ETag would still be deleted); for a folder while one is there.
-That look is made first and again as the last step before the next DELETE of
-that name. It only lets that delete go on: the note stays until such a DELETE
+That look is made first and again as the last reads before the next DELETE of
+that name: each path with a note is read once, and that one answer is compared
+with every note of that path (two lost deletes of one path at two versions are
+both checked against the same read). The path about to be deleted is read last,
+and must still be exactly what the first look found (file id, ETag, mount,
+owner, permissions, kind) and match none of its own notes; nothing is read after
+it, and any difference refuses with nothing sent. It only lets that delete go on: the note stays until such a DELETE
 went out right after the look and was answered 204, since a path that was gone
 or changed may come back. A call that is refused, finds nothing at its own
 path, or whose DELETE is answered with a 4xx (not carried out), keeps it. A version that comes back after that last look can still let

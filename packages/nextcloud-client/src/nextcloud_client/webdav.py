@@ -4564,10 +4564,10 @@ class WebDAVClient(BaseNextcloudClient):
                 ]
             )
             if look_second > floor:
-                # The last look before the DELETE: an earlier one of this
-                # name must still be unable to land (for this very path it
-                # repeats the look above).
-                await self._settle_pending(state, name)
+                # The last reads before the DELETE: every earlier one of this
+                # name must still be unable to land, and the target, read
+                # last, must still be what the first look found.
+                await self._settle_pending(state, name, target, found)
                 break
             wait = floor - look_second + 1
             if wait > _TRASH_MAX_WAIT:
@@ -4799,7 +4799,13 @@ class WebDAVClient(BaseNextcloudClient):
         else:
             state.floor = max(state.floor, fresh_second)
 
-    async def _settle_pending(self, state: "_TrashState", name: str) -> bool:
+    async def _settle_pending(
+        self,
+        state: "_TrashState",
+        name: str,
+        target: str | None = None,
+        first: Dict[str, Any] | None = None,
+    ) -> bool:
         """Refuse while an earlier send of this process may still be carried out
         and could take the trash name that a delete of ``name`` would get.
 
@@ -4807,33 +4813,39 @@ class WebDAVClient(BaseNextcloudClient):
         ``<name>.d<second>``, shortened past 250 bytes, so a delete of another
         name goes ahead.
 
-        Each earlier send of that name is looked at: it can no longer land
-        once its path is gone, or, if it was sent with the file's ETag as
-        condition, the file there has another ETag (a late arrival then
-        fails with 404 or 412). The file id does not count: Sabre compares the
-        ETag only. A folder (sent without a condition) cannot land only once
-        it is gone, since a late arrival deletes whatever folder is there.
-        Raises :class:`FileTrashUnavailableError` if one still could, or a
-        look fails.
+        Each earlier send of that name could still land while its path holds
+        what it was sent for: for a file sent with its ETag as condition, the
+        same ETag (the file id does not count: Sabre compares the ETag only;
+        another ETag or no file makes a late arrival fail with 412 or 404);
+        for a folder, sent without a condition, any folder. The notes are
+        grouped by path, each path is read once, and that one answer is
+        compared with every note of that path: any match refuses.
 
-        This only lets the delete go on: the notes stay until a DELETE of the
-        name goes out right after such a look and is answered 204
-        (:meth:`_send_marked`), since
-        what was gone or changed may come back. One that comes back after
-        that last look can still let the old request through. Returns whether
-        there were notes.
+        With ``target`` (the path about to be deleted) and ``first`` (what
+        the first look found there) these are the last reads before the
+        DELETE: the other paths first, then the target itself, which must
+        still be what the first look found (file id, ETag, mount, owner,
+        permissions, kind) and must match none of its own notes. Nothing is
+        read after it. When no note names another path, the read right before
+        this call (the second look of :meth:`_trash_preflight`, already
+        compared with the first) is the target's last read, and its notes are
+        compared with ``first``.
+
+        Raises :class:`FileTrashUnavailableError` if one could still land, the
+        target changed, or a read fails; nothing is sent then and every note
+        stays. This only lets the delete go on: the notes stay until a DELETE
+        of the name goes out right after such reads and is answered 204
+        (:meth:`_send_marked`), since what was gone or changed may come back.
+        One that comes back after the last read can still let the old request
+        through. Returns whether there were notes.
         """
         notes = state.pending.get(self.username, {}).get(_trash_key(name), [])
+        by_path: Dict[str, list[_Pending]] = {}
         for pending in notes:
-            try:
-                found, _ = await self._mount_look(pending.path)
-            except (DavDescriptionError, HTTPError) as e:
-                unclear = f" (the look at it failed: {_reason(e)})"
-            else:
-                if not pending.matches(found):
-                    continue
-                unclear = ""
-            raise FileTrashUnavailableError(
+            by_path.setdefault(pending.path, []).append(pending)
+
+        def held(pending: "_Pending", unclear: str = "") -> FileTrashUnavailableError:
+            return FileTrashUnavailableError(
                 f"an earlier delete of the same name by this connector got no "
                 f"answer or an unclear one, and Nextcloud may still carry it "
                 f"out{unclear}, so "
@@ -4844,6 +4856,37 @@ class WebDAVClient(BaseNextcloudClient):
                 "Files app. A restart of the connector also clears this, so look "
                 "at the trash bin before restarting"
             )
+
+        def check(group: list[_Pending], found: Dict[str, Any] | None) -> None:
+            for pending in group:
+                if pending.matches(found):
+                    raise held(pending)
+
+        others = [path for path in by_path if path != target]
+        for path in others:
+            try:
+                found, _ = await self._mount_look(path)
+            except (DavDescriptionError, HTTPError) as e:
+                raise held(
+                    by_path[path][0], f" (the look at it failed: {_reason(e)})"
+                ) from e
+            check(by_path[path], found)
+        if target is None or first is None:
+            return bool(notes)
+        last = first
+        if others:
+            try:
+                last, _ = await self._mount_look(target)
+            except (DavDescriptionError, HTTPError) as e:
+                raise FileTrashUnavailableError(
+                    f"{target!r} could not be read clearly again right before "
+                    f"the delete ({_reason(e)})"
+                ) from e
+            if last is None or self._identity(last) != self._identity(first):
+                raise FileTrashUnavailableError(
+                    f"{target!r} changed while it was being checked. Look at it again"
+                )
+        check(by_path.get(target, []), last)
         return bool(notes)
 
     async def _trash_preflight(
