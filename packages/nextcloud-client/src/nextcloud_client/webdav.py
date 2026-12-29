@@ -1904,6 +1904,7 @@ class WebDAVClient(BaseNextcloudClient):
         *,
         if_destination_match: Optional[str] = None,
         send_once: bool = False,
+        on_send: Callable[[], None] | None = None,
     ) -> Dict[str, Any]:
         """Shared implementation of WebDAV MOVE and COPY.
 
@@ -1915,7 +1916,8 @@ class WebDAVClient(BaseNextcloudClient):
         ``send_once``: no retry, and a 5xx answer or a request that was sent
         but got no answer is returned as ``unclear`` (it may have been carried
         out: a retry would then meet our own copy). A request that certainly
-        never reached the server still raises.
+        never reached the server still raises. ``on_send`` is called right
+        before the request goes out.
         """
         await self._ensure_principal_id()
         source_webdav_path = self._webdav_path(source_path)
@@ -1944,6 +1946,8 @@ class WebDAVClient(BaseNextcloudClient):
             headers.update(
                 _destination_precondition_header(destination_uri, if_destination_match)
             )
+        if on_send is not None:
+            on_send()
         try:
             response = await self._make_request(
                 method,
@@ -3918,7 +3922,9 @@ class WebDAVClient(BaseNextcloudClient):
         )
 
     async def _one_transfer(
-        self, destination_path: str, send: Callable[[], Awaitable[Dict[str, Any]]]
+        self,
+        destination_path: str,
+        send: Callable[[Callable[[], None]], Awaitable[Dict[str, Any]]],
     ) -> Dict[str, Any]:
         """Run a guarded COPY or MOVE to ``destination_path`` through ``send``.
 
@@ -3930,9 +3936,15 @@ class WebDAVClient(BaseNextcloudClient):
         clear answer (``unclear`` in its result) may still be carried out
         later: its destination is noted per user, and another guarded copy or
         move to it, or to a path inside or above it, is refused until a look
-        shows something there (then the usual refusal applies). Raises
-        :class:`MoveRefusedError` for both. Another client writing the same
-        new name in the same moment is not covered.
+        shows something there (then the usual refusal applies). So is one
+        that ends in an error or a cancellation after its request was started
+        (``send`` calls the function it is given right before the request goes
+        out). A refusal, a clear 3xx or 4xx answer, the looks before the
+        request, or a request that certainly never reached the server leave no
+        note, since nothing would clear it. Raises :class:`MoveRefusedError` for both. Another client
+        writing the same new name in the same moment is not covered, and
+        neither is a folder that a lost copy is still filling: it is there
+        once it shows, and its note is dropped.
         """
         state = _trash_state()
         try:
@@ -3966,9 +3978,27 @@ class WebDAVClient(BaseNextcloudClient):
                     "to that name, or inside or above it, until it is there. "
                     "Choose another name."
                 )
-            result = await send()
-            if result.get("unclear"):
+            started = False
+
+            def going_out() -> None:
+                nonlocal started
+                started = True
+
+            def note() -> None:
                 state.destinations.setdefault(self.username, set()).add(target)
+
+            try:
+                result = await send(going_out)
+            except (MoveRefusedError, HTTPStatusError, *_NOT_SENT):
+                # A refusal, a clear answer (a 3xx or 4xx: not carried out),
+                # or a request that never reached the server.
+                raise
+            except BaseException:
+                if started:
+                    note()
+                raise
+            if result.get("unclear"):
+                note()
             return result
         finally:
             state.transfer_lock.release()
@@ -3985,9 +4015,13 @@ class WebDAVClient(BaseNextcloudClient):
         was copied), a 5xx or no answer is returned as ``unclear``.
         """
 
-        async def send() -> Dict[str, Any]:
-            result = await self.copy_resource(
-                source_path, destination_path, send_once=True
+        async def send(going_out: Callable[[], None]) -> Dict[str, Any]:
+            result = await self._transfer_resource(
+                "COPY",
+                source_path,
+                destination_path,
+                send_once=True,
+                on_send=going_out,
             )
             status = result.get("status_code")
             if result.get("unclear") or status is None or not 200 <= status < 300:
@@ -4009,11 +4043,16 @@ class WebDAVClient(BaseNextcloudClient):
         """:meth:`_guarded_move_now`, taking turns (:meth:`_one_transfer`)."""
         return await self._one_transfer(
             destination_path,
-            lambda: self._guarded_move_now(source_path, destination_path),
+            lambda going_out: self._guarded_move_now(
+                source_path, destination_path, going_out
+            ),
         )
 
     async def _guarded_move_now(
-        self, source_path: str, destination_path: str
+        self,
+        source_path: str,
+        destination_path: str,
+        going_out: Callable[[], None] = lambda: None,
     ) -> Dict[str, Any]:
         """Move only where nobody loses the file and nothing is replaced.
 
@@ -4184,7 +4223,13 @@ class WebDAVClient(BaseNextcloudClient):
             headers["If-Match"] = src["etag"]
         paths = {"source_path": source, "destination_path": destination}
         try:
+            going_out()
             response = await self._send_guarded("MOVE", source, headers)
+        except _NOT_SENT as e:
+            raise MoveRefusedError(
+                f"Nextcloud could not be reached ({type(e).__name__}), so the "
+                "move was not sent."
+            ) from e
         except HTTPStatusError as e:
             if e.response.status_code == 412:
                 # Sabre checks both conditions before it moves anything.
@@ -4695,12 +4740,14 @@ class WebDAVClient(BaseNextcloudClient):
         trash name (:meth:`_settle_pending`). With no answer the request may
         still be carried out by Nextcloud, at any time, and it is unknown
         whether it went out: ``pending`` is kept in ``state`` beside them, and
-        the error, or a cancellation, goes on. With an answer it went out
-        after that look, so they are dropped, and ``pending`` is kept only if
-        the answer leaves it open (:func:`_outstanding`: a gateway in front
-        of Nextcloud answers 502, 503 or 504 while Nextcloud may still be
-        working on it). A request that certainly never reached the server is
-        a refusal and changes nothing.
+        the error, or a cancellation, goes on. Only a 204 says it was carried
+        out right after that look, and only then are they dropped. A 4xx says
+        it was not carried out: an abandoned attempt, which keeps them and
+        adds nothing. An answer that leaves it open (:func:`_outstanding`: a
+        202, or a gateway in front of Nextcloud answering 502, 503 or 504
+        while Nextcloud may still be working on it) keeps them and adds
+        ``pending`` beside them. A request that certainly never reached the
+        server is a refusal and changes nothing.
         """
         try:
             answer = await send()
@@ -4714,11 +4761,12 @@ class WebDAVClient(BaseNextcloudClient):
         except BaseException:
             self._mark_pending(state, pending)
             raise
-        mine = state.pending.get(self.username, {})
-        mine.pop(_trash_key(pending.path), None)
-        if not mine:
-            state.pending.pop(self.username, None)
-        if _outstanding(answer.status_code):
+        if answer.status_code == 204:
+            mine = state.pending.get(self.username, {})
+            mine.pop(_trash_key(pending.path), None)
+            if not mine:
+                state.pending.pop(self.username, None)
+        elif _outstanding(answer.status_code):
             self._mark_pending(state, pending)
         return answer
 
@@ -4769,7 +4817,8 @@ class WebDAVClient(BaseNextcloudClient):
         look fails.
 
         This only lets the delete go on: the notes stay until a DELETE of the
-        name goes out right after such a look (:meth:`_send_marked`), since
+        name goes out right after such a look and is answered 204
+        (:meth:`_send_marked`), since
         what was gone or changed may come back. One that comes back after
         that last look can still let the old request through. Returns whether
         there were notes.

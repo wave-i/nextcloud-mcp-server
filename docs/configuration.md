@@ -1966,10 +1966,15 @@ call waits at most 30 seconds for the one before it, then refuses with nothing
 sent). A copy or move without a clear answer may still be carried out later:
 its destination is noted per Nextcloud user, and another copy or move to it, or
 to a path inside or above it, is refused until a look shows something there
-(then the usual refusal applies); the refusal says to choose another name. The
-note lives in memory, like the one for deletes below. "Never replaces" covers
-the connector's own calls only: another client writing the same new name in
-the same moment is not covered.
+(then the usual refusal applies); the refusal says to choose another name. A
+call that is cancelled or fails after its request went out is noted the same
+way; a refusal, a clear 4xx answer or a request that never reached Nextcloud is
+not. The note lives in memory, like the one for deletes below. "Never replaces"
+covers the connector's own copies and moves among each other; anything else that
+writes the same new name in the same moment, another tool of this connector
+included, is not covered. A lost copy of a folder shows at its destination while
+Nextcloud may still be filling it, so the note is dropped then, and a copy to a
+path inside that folder can still meet the late copy.
 Editing an existing file with `nc_webdav_write_file` (with its etag) is not
 affected.
 
@@ -2125,9 +2130,9 @@ that ETag, whatever its file id (Nextcloud compares the ETag only, so another
 file with the old ETag would still be deleted); for a folder while one is there.
 That look is made first and again as the last step before the next DELETE of
 that name. It only lets that delete go on: the note stays until such a DELETE
-went out right after the look and was answered, since a path that was gone or
-changed may come back. A call that is refused, or finds nothing at its own
-path, keeps it. A version that comes back after that last look can still let
+went out right after the look and was answered 204, since a path that was gone
+or changed may come back. A call that is refused, finds nothing at its own
+path, or whose DELETE is answered with a 4xx (not carried out), keeps it. A version that comes back after that last look can still let
 the old request through. Deletes of other names
 go ahead: they cannot displace each other in the trash bin, and if one of them
 gets no clear answer too, it is noted beside the first, under its own name.
