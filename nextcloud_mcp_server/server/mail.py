@@ -8,11 +8,18 @@ from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from typing import Annotated
 
-from httpx2 import HTTPStatusError, RequestError
+from httpx2 import (
+    ConnectError,
+    ConnectTimeout,
+    HTTPStatusError,
+    PoolTimeout,
+    RequestError,
+)
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
+from nextcloud_client.base import ResponseTooLarge
 from nextcloud_client.mail import (
     DEFAULT_TAG_COLOR,
     DraftMayExistError,
@@ -23,7 +30,11 @@ from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
-from nextcloud_mcp_server.destructive_tools import refuse_mail_move
+from nextcloud_mcp_server.destructive_tools import (
+    MailTrashMove,
+    mail_move_check,
+    trash_retention_note,
+)
 from nextcloud_mcp_server.models.mail import (
     GetAttachmentResponse,
     GetMessageResponse,
@@ -1070,6 +1081,11 @@ async def nc_mail_move_message(
     With ``MCP_DISABLE_DESTRUCTIVE_TOOLS`` set, a move into the trash or the
     junk mailbox (or a subfolder of either) is refused: the trash can be
     emptied automatically and junk purged, so that is a delete by another name.
+    With ``MCP_ALLOW_MAIL_TRASH`` as well, a message may go into its own
+    account's trash mailbox (that mailbox itself, from nc_mail_list_mailboxes),
+    unless it is already in the trash. The message is looked at first and the
+    move is sent once: if no clear answer comes back, the result says so and
+    the move is not repeated. Junk and permanent deletes stay refused.
 
     Args:
         message_id: Numeric message id
@@ -1084,12 +1100,53 @@ async def nc_mail_move_message(
         id, which fails rather than repeating the move.
     """
     client = await get_client(ctx)
-    await refuse_mail_move(client.mail, destination_mailbox_id)
+    trash = await mail_move_check(client.mail, message_id, destination_mailbox_id)
+    if trash is not None:
+        return await _move_to_mail_trash(client, message_id, trash)
     with _mail_errors(f"moving message {message_id}"):
         await client.mail.move_message(message_id, destination_mailbox_id)
     return MailActionResponse(
         message_id=message_id,
         message=f"Message moved to mailbox {destination_mailbox_id}",
+    )
+
+
+async def _move_to_mail_trash(
+    client: NextcloudClient, message_id: int, trash: MailTrashMove
+) -> MailActionResponse:
+    """Send the checked move into the trash once, and say what is known."""
+    trash_id = trash.trash_mailbox_id
+    unclear = (
+        f"The move of message {message_id} into the trash mailbox {trash_id} "
+        "was sent once and got no clear answer ({why}), so it may have been "
+        "carried out or not. It is not repeated. List the trash mailbox and "
+        "the mailbox the message was in to see where it is, and do not call "
+        "this again with the same id."
+    )
+    try:
+        await client.mail.move_message(message_id, trash_id, send_once=True)
+    except (ConnectError, ConnectTimeout, PoolTimeout) as e:
+        raise MCPError(
+            code=-1,
+            message=f"Nextcloud could not be reached ({type(e).__name__}), so "
+            "the move was not sent. Nothing was moved.",
+        ) from e
+    except HTTPStatusError as e:
+        status = e.response.status_code
+        if 400 <= status < 500 and status not in (408, 429):
+            raise MCPError(
+                code=-1,
+                message=f"The Mail app refused the move (HTTP {status}). "
+                "Nothing was moved.",
+            ) from e
+        raise MCPError(code=-1, message=unclear.format(why=f"HTTP {status}")) from e
+    except (RequestError, ResponseTooLarge, ValueError, RuntimeError) as e:
+        # Also an answer that cannot be read: the move was carried out or not.
+        raise MCPError(code=-1, message=unclear.format(why=_failure(e))) from e
+    return MailActionResponse(
+        message_id=message_id,
+        message=f"Message moved to the trash mailbox {trash_id}. "
+        + trash_retention_note(trash.account),
     )
 
 

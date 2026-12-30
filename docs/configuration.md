@@ -2341,7 +2341,38 @@ found by their special-use role, by the account's `trashMailboxId` and
 "Spam", "Bulk Mail"; case-insensitive, on the last part of the folder name). A
 destination that cannot be looked up is refused as well.
 `nc_mail_set_flags` with `junk=true` is refused for the same reason, because the
-Mail app may move the message to the junk mailbox.
+Mail app may move the message to the junk mailbox (Mail 5.12.4 does so as soon as
+the account has a junk mailbox, and emails a spam report if the administrator
+set a report address).
+
+### Moving mail into the trash
+
+```bash
+MCP_DISABLE_DESTRUCTIVE_TOOLS=true
+MCP_ALLOW_MAIL_TRASH=true  # nc_mail_move_message into the account's own trash
+```
+
+With both set (default off), `nc_mail_move_message` may move a message into the
+trash mailbox of the message's own account: the mailbox the account names as
+`trashMailboxId`, itself. The tool first looks up the destination and the
+message, and refuses, before anything is sent, when the destination is junk or
+inside junk, a subfolder of the trash or a mailbox that only looks like a trash,
+another account's trash, or a mailbox that cannot be found, and when the
+message cannot be looked at or is already in the trash or below it (deleting
+it from there would be for good). The move is then sent once. If no clear
+answer comes back (a timeout, a broken connection, a 5xx), the answer says the
+move may or may not have happened, and it is not repeated; listing the trash
+shows where the message is. `nc_mail_delete_message` stays hidden: it expunges
+a message that is already in the trash. Junk and `junk=true` stay refused.
+
+The Mail app can empty the trash on its own: each account has a **trash
+retention** setting (Mail settings of the account, "Trash retention"). It is off
+by default (Mail 5.12.4 stores no value, and nothing is deleted). With N days
+set, a daily background job deletes a message for good once it has been in the
+trash for N days, counted from when Mail first saw it there. The tool reads the
+setting (`trashRetentionDays` of the account) and states it in its answer and in
+its refusal. The mail provider may empty the trash by a rule of its own, which
+the tool cannot see, and says so.
 
 Deliberately not covered, because they reach no one outside the account or no
 arbitrary address:

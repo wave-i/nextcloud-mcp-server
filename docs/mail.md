@@ -20,7 +20,7 @@ and managing message state (flags, tags, move, delete).
 | `nc_mail_set_flags` | Mark read/unread, star, mark answered or junk |
 | `nc_mail_create_tag` | Create a tag, or look up an existing one by name |
 | `nc_mail_set_tag` / `nc_mail_remove_tag` | Add / remove a tag on a message |
-| `nc_mail_move_message` | Move a message to another mailbox |
+| `nc_mail_move_message` | Move a message to another mailbox. Into the account's own trash only with `MCP_ALLOW_MAIL_TRASH` while `MCP_DISABLE_DESTRUCTIVE_TOOLS` is on ([configuration](configuration.md#moving-mail-into-the-trash)) |
 | `nc_mail_delete_message` | Move a message to trash (or expunge it if already there) |
 
 ### Scopes

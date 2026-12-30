@@ -176,6 +176,9 @@ _DEFAULTS: dict[str, Any] = {
     # bin only) and allow changing/deleting events that already have attendees.
     "mcp_allow_file_trash": False,
     "mcp_allow_attendee_event_changes": False,
+    # With the switch on, allow nc_mail_move_message into the message's own
+    # account's trash mailbox (never junk, never a permanent delete).
+    "mcp_allow_mail_trash": False,
     "enable_semantic_search": False,
     "enable_background_operations": False,
     "vector_sync_enabled": False,

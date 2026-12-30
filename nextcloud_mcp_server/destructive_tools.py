@@ -28,6 +28,13 @@ retention period, and providers purge junk, so such a move is a delete with a
 delay. Marking a message as junk is refused for the same reason, since the Mail
 app may move it to the junk mailbox.
 
+With ``MCP_ALLOW_MAIL_TRASH=true`` as well, one such move stays available:
+``nc_mail_move_message`` into the account's own trash mailbox, for a message
+of that account that is not already in the trash (``mail_move_check``). The
+move is sent once. Junk, a subfolder of the trash, another account's trash and
+``nc_mail_delete_message`` (which expunges a message already in the trash) stay
+refused. The variable does nothing while the switch is off.
+
 With ``MCP_ALLOW_CALENDAR_EVENT_DELETE=true`` as well, one delete stays
 available: ``nc_calendar_delete_event`` for a whole event, which Nextcloud moves
 into the calendar trash bin (the owner's, for a shared calendar). Only then, and
@@ -47,6 +54,7 @@ typo cannot silently re-enable deletes.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import json
 import logging
@@ -63,10 +71,12 @@ _KEY = "MCP_DISABLE_DESTRUCTIVE_TOOLS"
 _ALLOW_EVENT_DELETE_KEY = "MCP_ALLOW_CALENDAR_EVENT_DELETE"
 _ALLOW_FILE_TRASH_KEY = "MCP_ALLOW_FILE_TRASH"
 _ALLOW_ATTENDEE_EVENTS_KEY = "MCP_ALLOW_ATTENDEE_EVENT_CHANGES"
+_ALLOW_MAIL_TRASH_KEY = "MCP_ALLOW_MAIL_TRASH"
 _OPT_IN_KEYS = (
     _ALLOW_EVENT_DELETE_KEY,
     _ALLOW_FILE_TRASH_KEY,
     _ALLOW_ATTENDEE_EVENTS_KEY,
+    _ALLOW_MAIL_TRASH_KEY,
 )
 
 # Destructive by annotation, but with the opt-in above they only ever move a
@@ -178,6 +188,11 @@ def file_trash_allowed() -> bool:
     return _read_opt_in(_ALLOW_FILE_TRASH_KEY) is True
 
 
+def mail_trash_allowed() -> bool:
+    """Whether a message may be moved into its account's own trash mailbox."""
+    return _read_opt_in(_ALLOW_MAIL_TRASH_KEY) is True
+
+
 def attendee_event_changes_allowed() -> bool:
     """Whether events that already have attendees may be changed or deleted.
 
@@ -215,6 +230,11 @@ def check_destructive_switch() -> None:
             logger.info(
                 "%s is on: files and folders may be moved into a trash bin",
                 _ALLOW_FILE_TRASH_KEY,
+            )
+        if mail_trash_allowed():
+            logger.info(
+                "%s is on: a message may be moved into its account's own trash mailbox",
+                _ALLOW_MAIL_TRASH_KEY,
             )
         if attendee_event_changes_allowed():
             logger.info(
@@ -488,14 +508,34 @@ def _is_inside(child: dict[str, Any], parent: dict[str, Any]) -> bool:
     return any(child_name.startswith(parent_name + d) for d in delimiters)
 
 
-async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | None:
-    """Why moving mail into this mailbox is refused, or None.
+def trash_retention_note(account: dict[str, Any]) -> str:
+    """What the Mail app does with this account's trash on its own."""
+    provider = " The mail provider may have its own rule for the trash."
+    if "trashRetentionDays" not in account:
+        return (
+            "Whether the Mail app empties this account's trash by itself is "
+            "unknown." + provider
+        )
+    days = account["trashRetentionDays"]
+    if isinstance(days, int) and not isinstance(days, bool) and days > 0:
+        return (
+            f"This account's trash retention is {days} days: the Mail app "
+            f"deletes a message for good about {days} days after it arrived in "
+            "the trash." + provider
+        )
+    return (
+        "This account's trash retention is off: the Mail app does not empty "
+        "the trash by itself." + provider
+    )
 
-    Refuses the trash and the junk mailbox and their subfolders, found by
-    special-use role, by the account's ``trashMailboxId`` / ``junkMailboxId``,
-    or, for servers that flag neither, by a well-known folder name such as
-    "Trash", "Deleted Items", "Papierkorb", "Junk" or "Spam". Fails closed: a destination that cannot be looked up,
-    or that belongs to no account, is refused as well.
+
+async def _look_up_destination(
+    mail: Any, destination_mailbox_id: int
+) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]] | str:
+    """The destination's account, its mailboxes and the destination, or why not.
+
+    Fails closed: a destination that cannot be looked up, or that belongs to
+    no account, gives the reason for refusing instead.
     """
     try:
         for account in await mail.list_accounts():
@@ -507,17 +547,8 @@ async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | Non
                 (m for m in mailboxes if m.get("databaseId") == destination_mailbox_id),
                 None,
             )
-            if destination is None:
-                continue
-            for mailbox in mailboxes:
-                role = _bin_role(mailbox, account)
-                if role is not None and _is_inside(destination, mailbox):
-                    return (
-                        f"mailbox {destination_mailbox_id} is the {role} mailbox "
-                        "or inside it, and a move there is a delete with a "
-                        "delay. Ask the user to do it in Nextcloud."
-                    )
-            return None
+            if destination is not None:
+                return account, mailboxes, destination
     except Exception:
         logger.warning(
             "Could not check mailbox %s before a move; refusing it",
@@ -532,6 +563,138 @@ async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | Non
         f"mailbox {destination_mailbox_id} was not found in any mail account, so "
         "the move is refused. Use a databaseId from nc_mail_list_mailboxes."
     )
+
+
+def _bin_roles_around(
+    destination: dict[str, Any],
+    account: dict[str, Any],
+    mailboxes: list[dict[str, Any]],
+) -> list[str]:
+    """The roles (trash, junk) of the bins the destination is, or is inside."""
+    roles = []
+    for mailbox in mailboxes:
+        role = _bin_role(mailbox, account)
+        if role is not None and _is_inside(destination, mailbox):
+            roles.append(role)
+    return roles
+
+
+def _bin_refusal(destination_mailbox_id: int, role: str) -> str:
+    return (
+        f"mailbox {destination_mailbox_id} is the {role} mailbox or inside it, "
+        "and a move there is a delete with a delay. Ask the user to do it in "
+        "Nextcloud."
+    )
+
+
+async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | None:
+    """Why moving mail into this mailbox is refused, or None.
+
+    Refuses the trash and the junk mailbox and their subfolders, found by
+    special-use role, by the account's ``trashMailboxId`` / ``junkMailboxId``,
+    or, for servers that flag neither, by a well-known folder name such as
+    "Trash", "Deleted Items", "Papierkorb", "Junk" or "Spam". Fails closed: a
+    destination that cannot be looked up, or that belongs to no account, is
+    refused as well. :func:`mail_move_check` adds the one exception.
+    """
+    found = await _look_up_destination(mail, destination_mailbox_id)
+    if isinstance(found, str):
+        return found
+    account, mailboxes, destination = found
+    roles = _bin_roles_around(destination, account, mailboxes)
+    if not roles:
+        return None
+    return _bin_refusal(destination_mailbox_id, roles[0])
+
+
+@dataclasses.dataclass(frozen=True)
+class MailTrashMove:
+    """A move into the account's own trash mailbox that may go out, once."""
+
+    account: dict[str, Any]
+    trash_mailbox_id: int
+
+
+def _mail_move_error(reason: str) -> ToolError:
+    return ToolError(
+        f"nc_mail_move_message: refused on this server because {_KEY} is set. {reason}"
+    )
+
+
+async def mail_move_check(
+    mail: Any, message_id: int, destination_mailbox_id: int
+) -> MailTrashMove | None:
+    """Refuse a mail move into a bin while the switch is on.
+
+    Returns None for an ordinary move (or while the switch is off), and a
+    :class:`MailTrashMove` for the one move into a bin that may go out: with
+    ``MCP_ALLOW_MAIL_TRASH``, into the trash mailbox of the message's own
+    account (the account's ``trashMailboxId``, not a subfolder or a
+    look-alike), for a message that is not already in the trash or below it.
+    Looks at the message first. Raises ``ToolError`` for everything else,
+    before anything is sent.
+    """
+    if not destructive_tools_disabled():
+        return None
+    found = await _look_up_destination(mail, destination_mailbox_id)
+    if isinstance(found, str):
+        raise _mail_move_error(found)
+    account, mailboxes, destination = found
+    roles = _bin_roles_around(destination, account, mailboxes)
+    if not roles:
+        return None
+    if "junk" in roles:
+        raise _mail_move_error(_bin_refusal(destination_mailbox_id, "junk"))
+    if not mail_trash_allowed():
+        raise _mail_move_error(
+            _bin_refusal(destination_mailbox_id, roles[0])
+            + " "
+            + trash_retention_note(account)
+        )
+    trash_id = account.get("trashMailboxId")
+    if trash_id is None or destination.get("databaseId") != trash_id:
+        where = "none is set" if trash_id is None else f"mailbox {trash_id}"
+        raise _mail_move_error(
+            f"mailbox {destination_mailbox_id} is inside the trash or looks "
+            "like one, but only the account's own trash mailbox itself "
+            f"({where}) may take a message. Nothing was moved."
+        )
+    try:
+        record = await mail.get_message_record(message_id)
+    except Exception:
+        logger.warning(
+            "Could not look at message %s before a move to the trash; refusing it",
+            message_id,
+            exc_info=True,
+        )
+        raise _mail_move_error(
+            f"message {message_id} could not be looked at, so it is unclear "
+            "where it is. Nothing was moved."
+        ) from None
+    source_id = record.get("mailboxId")
+    source = next(
+        (
+            m
+            for m in mailboxes
+            if source_id is not None and m.get("databaseId") == source_id
+        ),
+        None,
+    )
+    if source is None:
+        raise _mail_move_error(
+            f"message {message_id} is not in the account of mailbox "
+            f"{destination_mailbox_id}, and a message may only go to its own "
+            "account's trash. Nothing was moved."
+        )
+    if any(
+        _bin_role(m, account) == "trash" and _is_inside(source, m) for m in mailboxes
+    ):
+        raise _mail_move_error(
+            f"message {message_id} is already in the trash (mailbox "
+            f"{source_id}), and deleting it from there would be for good. Ask "
+            "the user to do it in Nextcloud. Nothing was moved."
+        )
+    return MailTrashMove(account=account, trash_mailbox_id=trash_id)
 
 
 def calendar_delete_refusal(reason: str) -> ToolError:
@@ -573,15 +736,3 @@ def attendee_update_refusal(reason: str) -> ToolError:
         f"nc_calendar_update_event: refused on this server because {_KEY} is "
         f"set: {reason}"
     )
-
-
-async def refuse_mail_move(mail: Any, destination_mailbox_id: int) -> None:
-    """Refuse a mail move into the trash or junk mailbox when the switch is on."""
-    if not destructive_tools_disabled():
-        return
-    reason = await mail_move_refusal(mail, destination_mailbox_id)
-    if reason is not None:
-        raise ToolError(
-            f"nc_mail_move_message: refused on this server because {_KEY} is "
-            f"set. {reason}"
-        )

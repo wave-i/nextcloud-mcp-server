@@ -1022,7 +1022,27 @@ class MailClient(BaseNextcloudClient):
             "DELETE", f"/messages/{message_id}/tags/{quote(imap_label, safe='')}"
         )
 
-    async def move_message(self, message_id: int, destination_mailbox_id: int) -> None:
+    async def get_message_record(self, message_id: int) -> dict[str, Any]:
+        """The cached record of a message, including the mailbox it is in.
+
+        Uses ``GET /index.php/apps/mail/api/messages/{id}``
+        (``MessagesController::show``), which answers from the Mail app's cache
+        with ``databaseId`` and ``mailboxId``, unlike the OCS route of
+        :meth:`get_message`. A message this user cannot see answers 403.
+
+        Args:
+            message_id: The message database ID.
+        """
+        data = await self._api_get(f"/messages/{message_id}")
+        return data if isinstance(data, dict) else {}
+
+    async def move_message(
+        self,
+        message_id: int,
+        destination_mailbox_id: int,
+        *,
+        send_once: bool = False,
+    ) -> None:
         """Move a message to another mailbox.
 
         Uses ``POST /index.php/apps/mail/api/messages/{id}/move``.
@@ -1030,11 +1050,13 @@ class MailClient(BaseNextcloudClient):
         Args:
             message_id: The message database ID.
             destination_mailbox_id: Target mailbox database ID.
+            send_once: Send the move exactly once, whatever comes back.
         """
         await self._api_write(
             "POST",
             f"/messages/{message_id}/move",
             json_data={"destFolderId": destination_mailbox_id},
+            send_once=send_once,
         )
 
     async def delete_message(self, message_id: int) -> None:
