@@ -2345,6 +2345,12 @@ Mail app may move the message to the junk mailbox (Mail 5.12.4 does so as soon a
 the account has a junk mailbox, and emails a spam report if the administrator
 set a report address).
 
+`nc_mail_save_draft` stays available, but only if the account's drafts mailbox is
+clearly one: Mail writes the draft to whatever the account's `draftsMailboxId`
+names. The tool refuses, before anything is staged, if that is unset, is not a
+mailbox of this account, is trash or junk or inside either, or has another role
+(inbox, sent, archive, snooze).
+
 ### Moving mail into the trash
 
 ```bash
@@ -2356,13 +2362,15 @@ With both set (default off), `nc_mail_move_message` may move a message into the
 trash mailbox of the message's own account: the mailbox the account names as
 `trashMailboxId`, itself. The tool first looks up the destination and the
 message, and refuses, before anything is sent, when the destination is junk or
-inside junk, a subfolder of the trash or a mailbox that only looks like a trash,
+inside junk by any sign (special use, folder setting or name, even if the account
+also names it as its trash), is inside another trash, is a subfolder of the trash or a mailbox that only looks like a trash,
 another account's trash, or a mailbox that cannot be found, and when the
 message cannot be looked at or is already in the trash or below it (deleting
-it from there would be for good). The move is then sent once. If no clear
+it from there would be for good). Every move, with or without these settings and
+also out of the trash, is sent once. If no clear
 answer comes back (a timeout, a broken connection, a 5xx), the answer says the
-move may or may not have happened, and it is not repeated; listing the trash
-shows where the message is. `nc_mail_delete_message` stays hidden: it expunges
+move may or may not have happened, and it is not repeated; listing both
+mailboxes shows where the message is. `nc_mail_delete_message` stays hidden: it expunges
 a message that is already in the trash. Junk and `junk=true` stay refused.
 
 The Mail app can empty the trash on its own: each account has a **trash

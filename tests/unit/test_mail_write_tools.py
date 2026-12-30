@@ -355,7 +355,10 @@ async def test_save_draft_without_a_clear_answer_says_look_first(mail_tools, fak
     assert "ReadTimeout" in message
     assert "may or may not have been saved in account 1" in message
     assert "Nothing was sent" in message
-    assert "Do NOT save it again now" in message
+    assert "Do NOT save it again on your own" in message
+    assert "force_sync=true" in message
+    assert "Still missing is no proof" in message
+    assert "only if they decide so" in message
     assert "Drafts mailbox first" in message
     assert "within 15 minutes" in message
     assert "no draft was saved" not in message
@@ -386,8 +389,9 @@ async def test_save_draft_failing_before_the_save_says_nothing_was_saved(
 def test_save_draft_description_says_look_before_saving_again(mail_tools):
     """The answer itself can get lost, so the description has to say it too."""
     description = " ".join(mail_tools["nc_mail_save_draft"].description.split())
-    assert "before you save it again" in description
-    assert "within 15 minutes" in description
+    assert "Do not save it again on your own" in description
+    assert "within 15 minutes but also later" in description
+    assert "that is no proof" in description
 
 
 def test_save_draft_requires_only_the_draft_scope(mail_tools):

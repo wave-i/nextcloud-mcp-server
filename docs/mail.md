@@ -74,7 +74,15 @@ Under the hood it makes the same two calls as the Mail web UI's composer:
 Things worth knowing:
 
 - **No Drafts mailbox?** Mail creates one named `Drafts` on the first save and
-  assigns it as the account's drafts mailbox.
+  assigns it as the account's drafts mailbox. With
+  `MCP_DISABLE_DESTRUCTIVE_TOOLS` set, the tool refuses instead and asks the user
+  to choose one in Nextcloud Mail (account settings, default folders).
+- **Where the draft lands is checked first** while
+  `MCP_DISABLE_DESTRUCTIVE_TOOLS` is set. Mail writes a draft to whatever mailbox
+  the account names for drafts. The tool refuses, before anything is staged, if
+  that mailbox is not one of this account's, is trash or junk or inside either,
+  or is also the inbox, sent, archive or snooze mailbox. A folder setting that
+  changes between this check and the save is not noticed.
 - **Find the draft in the Drafts mailbox.** Writing the draft to IMAP deletes
   the staging record, so the tool returns no id for it. Look for the draft in
   the Drafts mailbox (`nc_mail_list_mailboxes` → `specialUse` contains
@@ -99,12 +107,15 @@ Things worth knowing:
   marked failed, where nothing lists it.
 - **Without a clear answer, look before saving again.** The tool sends each of
   the two calls once and never resends them. After a timeout, a lost connection,
-  a server error (5xx) or a clean-up that failed, it can't know whether the
+  a server error (5xx), an answer that doesn't confirm the step or a clean-up
+  that wasn't confirmed, it can't know whether the
   draft exists, and its error says so. The draft may already be in Drafts, or
   still be staged: Mail's background job runs every five minutes and writes
   staged drafts older than five minutes to the Drafts mailbox, so a late draft
-  usually shows up within 15 minutes, and later if Nextcloud's cron is late.
-  Saving again before that can leave two drafts. Nothing is sent in any of
+  usually shows up within 15 minutes, and later if Nextcloud's cron is late or
+  the list is stale. So 15 minutes is when to look again (with
+  `force_sync=true`), not proof that no draft is coming. Saving again can leave
+  two drafts, so the user decides that. Nothing is sent in any of
   these cases.
 
 **Operators with a fixed OIDC client:** `mail.draft` must be in that client's

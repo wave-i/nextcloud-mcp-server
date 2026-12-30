@@ -31,7 +31,7 @@ from pydantic import Field
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.destructive_tools import (
-    MailTrashMove,
+    mail_draft_check,
     mail_move_check,
     trash_retention_note,
 )
@@ -658,9 +658,11 @@ async def nc_mail_save_draft(
     """Save an email as a draft WITHOUT sending it (requires mail.draft scope).
 
     Nothing is delivered to anyone. The draft is written to the account's
-    Drafts mailbox (created as "Drafts" if the account has none), where the
-    user can review, edit and send it from Nextcloud Mail or any other mail
-    client. Use this to prepare a message, for example a reply, that a person
+    Drafts mailbox, where the user can review, edit and send it from Nextcloud
+    Mail or any other mail client. If the account has none, the Mail app creates
+    "Drafts". With ``MCP_DISABLE_DESTRUCTIVE_TOOLS`` set, the draft is refused
+    instead, and also when the mailbox set for drafts is missing, is trash or
+    junk (or inside either) or has another role. Use this to prepare a message, for example a reply, that a person
     sends themselves.
 
     The ``From:`` identity is derived by the Mail app from ``account_id``.
@@ -681,8 +683,11 @@ async def nc_mail_save_draft(
 
     If a call fails without a clear answer, the draft may exist all the same:
     Nextcloud can still put it into the Drafts mailbox by itself, usually
-    within 15 minutes. Look there (nc_mail_list_mailboxes, then
-    nc_mail_list_messages) before you save it again, or the user gets it twice.
+    within 15 minutes but also later. Do not save it again on your own, or the
+    user can get it twice. Look there now and again after 15 minutes
+    (nc_mail_list_messages with force_sync=true; only ``sync_status`` "synced"
+    is current). If it is still missing, that is no proof: tell the user and
+    save again only if they decide so.
 
     The draft is marked as AI-generated, which Nextcloud Mail (5.12 and
     later) shows when the draft is opened. The person sending it can remove
@@ -712,6 +717,7 @@ async def nc_mail_save_draft(
     bcc_list = _recipient_dicts(bcc)
 
     client = await get_client(ctx)
+    await mail_draft_check(client.mail, account_id)
     try:
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
@@ -737,11 +743,13 @@ async def nc_mail_save_draft(
             code=-1,
             message=f"No clear answer from Nextcloud ({_failure(e.__cause__)}): "
             f"the draft may or may not have been saved in account {account_id}. "
-            "Nothing was sent. Do NOT save it again now. Look in the account's "
-            "Drafts mailbox first (nc_mail_list_mailboxes, then "
-            "nc_mail_list_messages). If it is not there, Nextcloud can still "
-            "put it there by itself, usually within 15 minutes. Tell the user, "
-            "and save it again only if it is still missing after that.",
+            "Nothing was sent. Do NOT save it again on your own. Look in the "
+            "account's Drafts mailbox first (nc_mail_list_mailboxes, then "
+            "nc_mail_list_messages with force_sync=true; only sync_status "
+            "'synced' is current). If it is not there, Nextcloud can still put "
+            "it there by itself, usually within 15 minutes but also later, so "
+            "look again then. Still missing is no proof that it will not "
+            "come: tell the user, and save it again only if they decide so.",
         ) from e
     except RequestError as e:
         raise MCPError(
@@ -756,15 +764,12 @@ async def nc_mail_save_draft(
             f"{e.response.text[:500]}. Nothing was sent and no draft was saved.",
         ) from e
 
-    # Mail 3.3-6.0 answer the move with {"status", "data": "Message moved to
-    # IMAP"}. The confirmation is informational only, so an unexpected shape
-    # leaves it empty rather than failing a save that already succeeded.
-    move_response = result.get("response")
-    move_result = move_response.get("data") if isinstance(move_response, dict) else None
+    # The client has checked both answers: {"status": "success", "data":
+    # "Message moved to IMAP"} is what a saved draft looks like.
     return SaveDraftResponse(
         account_id=account_id,
         subject=subject,
-        move_result=move_result if isinstance(move_result, str) else None,
+        move_result=result["response"]["data"],
         message=f"Draft saved to the Drafts mailbox of account {account_id}. "
         "Nothing was sent.",
     )
@@ -1083,9 +1088,12 @@ async def nc_mail_move_message(
     emptied automatically and junk purged, so that is a delete by another name.
     With ``MCP_ALLOW_MAIL_TRASH`` as well, a message may go into its own
     account's trash mailbox (that mailbox itself, from nc_mail_list_mailboxes),
-    unless it is already in the trash. The message is looked at first and the
-    move is sent once: if no clear answer comes back, the result says so and
-    the move is not repeated. Junk and permanent deletes stay refused.
+    unless it is already in the trash. The message is looked at first. Junk
+    and permanent deletes stay refused.
+
+    Every move, also out of the trash, is sent once. If no clear answer comes
+    back, the error says so: the message may have been moved or not. Look in
+    both mailboxes before doing anything else.
 
     Args:
         message_id: Numeric message id
@@ -1101,30 +1109,33 @@ async def nc_mail_move_message(
     """
     client = await get_client(ctx)
     trash = await mail_move_check(client.mail, message_id, destination_mailbox_id)
-    if trash is not None:
-        return await _move_to_mail_trash(client, message_id, trash)
-    with _mail_errors(f"moving message {message_id}"):
-        await client.mail.move_message(message_id, destination_mailbox_id)
+    target = f"the trash mailbox {destination_mailbox_id}"
+    if trash is None:
+        target = f"mailbox {destination_mailbox_id}"
+    await _move_once(client, message_id, destination_mailbox_id, target)
+    note = "" if trash is None else ". " + trash_retention_note(trash.account)
     return MailActionResponse(
-        message_id=message_id,
-        message=f"Message moved to mailbox {destination_mailbox_id}",
+        message_id=message_id, message=f"Message moved to {target}{note}"
     )
 
 
-async def _move_to_mail_trash(
-    client: NextcloudClient, message_id: int, trash: MailTrashMove
-) -> MailActionResponse:
-    """Send the checked move into the trash once, and say what is known."""
-    trash_id = trash.trash_mailbox_id
+async def _move_once(
+    client: NextcloudClient, message_id: int, mailbox_id: int, target: str
+) -> None:
+    """Send the checked move once, and raise what is known if it fails.
+
+    The Mail app answers 503 also when IMAP broke off in the middle of the
+    move, so no 5xx proves that nothing happened.
+    """
     unclear = (
-        f"The move of message {message_id} into the trash mailbox {trash_id} "
-        "was sent once and got no clear answer ({why}), so it may have been "
-        "carried out or not. It is not repeated. List the trash mailbox and "
-        "the mailbox the message was in to see where it is, and do not call "
-        "this again with the same id."
+        f"The move of message {message_id} to {target} was sent once and got no "
+        "clear answer ({why}), so it may have been carried out or not. It is "
+        "not repeated. List both the destination and the mailbox the message "
+        "was in (nc_mail_list_messages with force_sync=true) to see where it "
+        "is, and do not call this again with the same id before that."
     )
     try:
-        await client.mail.move_message(message_id, trash_id, send_once=True)
+        await client.mail.move_message(message_id, mailbox_id)
     except (ConnectError, ConnectTimeout, PoolTimeout) as e:
         raise MCPError(
             code=-1,
@@ -1143,11 +1154,6 @@ async def _move_to_mail_trash(
     except (RequestError, ResponseTooLarge, ValueError, RuntimeError) as e:
         # Also an answer that cannot be read: the move was carried out or not.
         raise MCPError(code=-1, message=unclear.format(why=_failure(e))) from e
-    return MailActionResponse(
-        message_id=message_id,
-        message=f"Message moved to the trash mailbox {trash_id}. "
-        + trash_retention_note(trash.account),
-    )
 
 
 @require_scopes("mail.write")

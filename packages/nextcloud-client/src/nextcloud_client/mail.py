@@ -107,8 +107,24 @@ def _certainly_not_done(error: Exception) -> bool:
     """
     if isinstance(error, HTTPStatusError):
         status = error.response.status_code
-        return status < 500 and status != 408
+        return 400 <= status < 500 and status != 408
     return isinstance(error, (ConnectError, ConnectTimeout, PoolTimeout))
+
+
+def _confirmed(result: Any, step: str) -> Any:
+    """The ``data`` of Mail's success envelope, or ``RequestError``.
+
+    Every draft route answers ``{"status": "success", "data": ...}``. A 2xx with
+    anything else (an empty body, an error object) confirms nothing. The error
+    names only the step: the answer can carry the text of the draft.
+    """
+    if not isinstance(result, dict) or result.get("status") != "success":
+        raise RequestError(f"Draft {step}: the answer does not confirm it")
+    return result.get("data")
+
+
+def _is_id(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 #: Outcome of :meth:`MailClient.sync_mailbox_changes`.
@@ -787,7 +803,8 @@ class MailClient(BaseNextcloudClient):
             The staged ``LocalMessage`` dict (``id``, ``accountId``, ``subject``, ...).
 
         Raises:
-            RequestError: If the response carries no numeric draft id.
+            RequestError: If the response does not confirm a draft with a
+                positive id in this account.
         """
         payload = self._local_message_payload(
             account_id,
@@ -803,11 +820,15 @@ class MailClient(BaseNextcloudClient):
         result = await self._api_write(
             "POST", "/drafts", json_data=payload, send_once=True
         )
-        draft = result.get("data") if isinstance(result, dict) else None
-        if not isinstance(draft, dict) or not isinstance(draft.get("id"), int):
+        draft = _confirmed(result, "create")
+        if (
+            not isinstance(draft, dict)
+            or not _is_id(draft.get("id"))
+            or draft.get("accountId") != account_id
+        ):
             # Raise rather than return, for the same reason as send_message: the
             # caller would otherwise go on to move a draft that does not exist.
-            raise RequestError(f"Draft create returned no id; response: {result!r}")
+            raise RequestError("Draft create: no draft of this account in the answer")
         return draft
 
     async def move_draft_to_imap(self, draft_id: int) -> dict[str, Any]:
@@ -829,9 +850,17 @@ class MailClient(BaseNextcloudClient):
 
         Returns:
             The response body, ``{"status": "success", "data": "Message moved to IMAP"}``.
+
+        Raises:
+            RequestError: If the response does not confirm the move.
         """
         # Once: Mail may have written the draft to IMAP before it answered an error.
-        return await self._api_write("POST", f"/drafts/move/{draft_id}", send_once=True)
+        result = await self._api_write(
+            "POST", f"/drafts/move/{draft_id}", send_once=True
+        )
+        if not isinstance(_confirmed(result, "move"), str):
+            raise RequestError("Draft move: the answer does not confirm it")
+        return result
 
     async def delete_local_draft(self, draft_id: int) -> None:
         """Delete a draft that is still staged in the Mail app's database.
@@ -842,8 +871,13 @@ class MailClient(BaseNextcloudClient):
 
         Args:
             draft_id: The staged draft's id from :meth:`create_draft`.
+
+        Raises:
+            RequestError: If the response does not confirm the removal.
         """
-        await self._api_write("DELETE", f"/drafts/{draft_id}")
+        result = await self._api_write("DELETE", f"/drafts/{draft_id}")
+        if not isinstance(_confirmed(result, "clean-up"), str):
+            raise RequestError("Draft clean-up: the answer does not confirm it")
 
     async def save_draft(
         self,
@@ -1040,23 +1074,22 @@ class MailClient(BaseNextcloudClient):
         self,
         message_id: int,
         destination_mailbox_id: int,
-        *,
-        send_once: bool = False,
     ) -> None:
-        """Move a message to another mailbox.
+        """Move a message to another mailbox. Sent exactly once, never resent.
 
-        Uses ``POST /index.php/apps/mail/api/messages/{id}/move``.
+        Uses ``POST /index.php/apps/mail/api/messages/{id}/move``. Mail answers
+        503 also when IMAP broke off during the move, so a resend after any
+        error could act on a move that was carried out.
 
         Args:
             message_id: The message database ID.
             destination_mailbox_id: Target mailbox database ID.
-            send_once: Send the move exactly once, whatever comes back.
         """
         await self._api_write(
             "POST",
             f"/messages/{message_id}/move",
             json_data={"destFolderId": destination_mailbox_id},
-            send_once=send_once,
+            send_once=True,
         )
 
     async def delete_message(self, message_id: int) -> None:

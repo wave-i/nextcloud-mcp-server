@@ -783,6 +783,7 @@ async def test_move_message_sends_dest_folder_id(mocker):
     call = mock_make_request.call_args
     assert call.args == ("POST", "/apps/mail/api/messages/42/move")
     assert call.kwargs["json"] == {"destFolderId": 9}
+    assert call.kwargs["send_once"] is True
 
 
 async def test_delete_message_issues_delete(mocker):
@@ -1104,7 +1105,7 @@ def _mail_server(*answers) -> tuple[MailClient, list[tuple[str, str]]]:
     return MailClient(http, "testuser"), sent
 
 
-_STAGED = (201, {"status": "success", "data": {"id": 42}})
+_STAGED = (201, {"status": "success", "data": {"id": 42, "accountId": 1}})
 _MOVED = (202, {"status": "success", "data": "Message moved to IMAP"})
 _DISCARDED = (202, {"status": "success", "data": "Message deleted"})
 _CREATE = ("POST", "/index.php/apps/mail/api/drafts")
@@ -1124,6 +1125,16 @@ _DISCARD = ("DELETE", "/index.php/apps/mail/api/drafts/42")
         (408, {}),
         (201, b"<html>not json"),
         (201, {"status": "success", "data": None}),
+        (201, b""),
+        (200, {"status": "error", "message": "no"}),
+        (201, {"data": {"id": 42, "accountId": 1}}),
+        (201, {"status": "success", "data": {"id": 0, "accountId": 1}}),
+        (201, {"status": "success", "data": {"id": -1, "accountId": 1}}),
+        (201, {"status": "success", "data": {"id": True, "accountId": 1}}),
+        (201, {"status": "success", "data": {"id": "42", "accountId": 1}}),
+        (201, {"status": "success", "data": {"id": 42, "accountId": 2}}),
+        (201, {"status": "success", "data": {"id": 42}}),
+        (302, {}),
     ],
     ids=str,
 )
@@ -1166,6 +1177,10 @@ async def test_save_draft_refused_create_is_a_plain_failure(answer):
         (500, {}),
         (503, {}),
         (202, b"<html>not json"),
+        (202, b""),
+        (200, {"status": "error", "message": "no"}),
+        (202, {"status": "success", "data": None}),
+        (202, ["success"]),
     ],
     ids=str,
 )
@@ -1188,6 +1203,42 @@ async def test_save_draft_refused_move_with_clean_up_is_a_plain_failure():
 
     assert exc_info.value.response.status_code == 400
     assert sent == [_CREATE, _MOVE, _DISCARD]
+
+
+@pytest.mark.parametrize(
+    "move", [httpx2.ConnectError("refused"), (400, {})], ids=["not-sent", "refused"]
+)
+@pytest.mark.parametrize(
+    "cleanup",
+    [(200, {"status": "error"}), (202, b""), (202, {"status": "success"})],
+    ids=str,
+)
+async def test_save_draft_unconfirmed_clean_up_is_unclear(move, cleanup):
+    """Only a confirmed removal proves that no draft is left to appear later."""
+    client, sent = _mail_server(_STAGED, move, cleanup)
+
+    with pytest.raises(DraftMayExistError):
+        await client.save_draft(1, [], "Hi", "body")
+
+    assert sent == [_CREATE, _MOVE, _DISCARD]
+
+
+async def test_save_draft_not_sent_move_with_clean_up_is_a_plain_failure():
+    client, sent = _mail_server(_STAGED, httpx2.ConnectError("refused"), _DISCARDED)
+
+    with pytest.raises(httpx2.ConnectError):
+        await client.save_draft(1, [], "Hi", "body")
+
+    assert sent == [_CREATE, _MOVE, _DISCARD]
+
+
+async def test_an_unconfirmed_create_does_not_repeat_the_draft_text():
+    client, _ = _mail_server((200, {"status": "error", "data": "private words"}))
+
+    with pytest.raises(httpx2.RequestError) as exc_info:
+        await client.create_draft(1, [], "Hi", "body")
+
+    assert "private words" not in str(exc_info.value)
 
 
 async def test_save_draft_refused_move_without_clean_up_is_unclear():

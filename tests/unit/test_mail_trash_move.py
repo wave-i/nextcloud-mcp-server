@@ -4,8 +4,10 @@ With MCP_DISABLE_DESTRUCTIVE_TOOLS on and MCP_ALLOW_MAIL_TRASH on as well,
 ``nc_mail_move_message`` may move a message into the trash mailbox of its own
 account (``trashMailboxId``, itself). Junk, ``junk=True``, a subfolder or
 look-alike of the trash, another account's trash, an unknown mailbox and a
-message already in the trash stay refused, before anything is sent. The move
-is sent once; a lost answer is reported as unclear and not repeated.
+message already in the trash stay refused, before anything is sent. So does a
+trash that any sign also calls junk, or that is inside another bin. Every move,
+also out of the trash, is sent once; a lost answer is reported as unclear and
+not repeated.
 ``nc_mail_delete_message`` stays refused.
 """
 
@@ -140,7 +142,7 @@ async def test_a_message_goes_into_its_own_trash_once(
     result = await move(42, TRASH, _ctx())
 
     mail.get_message_record.assert_awaited_once_with(42)
-    mail.move_message.assert_awaited_once_with(42, TRASH, send_once=True)
+    mail.move_message.assert_awaited_once_with(42, TRASH)
     assert "moved to the trash mailbox 3" in result.message
     assert note in result.message
 
@@ -163,7 +165,7 @@ async def test_a_message_in_junk_may_go_to_the_trash(mocker, switches):
 
     await _move_tool(mocker, mail)(42, TRASH, _ctx())
 
-    mail.move_message.assert_awaited_once_with(42, TRASH, send_once=True)
+    mail.move_message.assert_awaited_once_with(42, TRASH)
 
 
 async def test_ordinary_sorting_is_unchanged(mocker, switches):
@@ -214,6 +216,42 @@ async def test_no_trash_mailbox_set_is_refused(mocker, switches):
     with pytest.raises(ToolError, match=r"\(none is set\)"):
         await _move_tool(mocker, mail)(42, TRASH, _ctx())
 
+    mail.move_message.assert_not_awaited()
+
+
+JUNK_WINS = "is the junk mailbox or inside it"
+CONTRADICTIONS = {
+    # The account names mailbox 3 as its trash, and another sign disagrees.
+    "flagged-junk": ({TRASH: {"specialUse": ["junk"]}}, {}, JUNK_WINS),
+    "flagged-both": ({TRASH: {"specialUse": ["trash", "junk"]}}, {}, JUNK_WINS),
+    "junk-by-role": ({TRASH: {"specialRole": "junk"}}, {}, JUNK_WINS),
+    "junk-by-name": ({TRASH: {"displayName": "Spam"}}, {}, JUNK_WINS),
+    "equal-ids": ({}, {"junkMailboxId": TRASH}, JUNK_WINS),
+    "below-junk": ({TRASH: {"name": "Junk.Trash"}}, {}, JUNK_WINS),
+    "below-another-trash": (
+        {TRASH: {"name": "Archive.Papierkorb.Bin"}},
+        {},
+        "is inside another trash mailbox",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", CONTRADICTIONS)
+async def test_a_contradictory_trash_takes_nothing(mocker, switches, case):
+    boxes, settings, why = CONTRADICTIONS[case]
+    switches()
+    listed, mailboxes = _accounts()
+    listed[0].update(settings)
+    for mailbox in mailboxes[1]:
+        mailbox.update(boxes.get(mailbox["databaseId"], {}))
+    mail = _fake_mail()
+    mail.list_accounts.return_value = listed
+    mail.get_mailboxes.side_effect = lambda account_id: mailboxes[account_id]
+
+    with pytest.raises(ToolError, match=why):
+        await _move_tool(mocker, mail)(42, TRASH, _ctx())
+
+    mail.get_message_record.assert_not_awaited()
     mail.move_message.assert_not_awaited()
 
 
@@ -274,17 +312,28 @@ def _status(code: int) -> httpx2.HTTPStatusError:
         (_status(429), "(HTTP 429)"),
     ],
 )
-async def test_a_lost_answer_is_unclear_and_not_repeated(mocker, switches, error, why):
+@pytest.mark.parametrize(
+    ("source", "destination"),
+    [(INBOX, TRASH), (TRASH, INBOX), (INBOX, PROJECTS)],
+    ids=["into-the-trash", "out-of-the-trash", "sorting"],
+)
+async def test_a_lost_answer_is_unclear_and_not_repeated(
+    mocker, switches, error, why, source, destination
+):
     switches()
-    mail = _fake_mail()
+    mail = _fake_mail(source=source)
     mail.move_message.side_effect = error
 
     with pytest.raises(MCPError) as e:
-        await _move_tool(mocker, mail)(42, TRASH, _ctx())
+        await _move_tool(mocker, mail)(42, destination, _ctx())
 
     assert "was sent once and got no clear answer " + why in str(e.value)
     assert "It is not repeated." in str(e.value)
-    mail.move_message.assert_awaited_once_with(42, TRASH, send_once=True)
+    assert "List both the destination and the mailbox the message was in" in str(
+        e.value
+    )
+    assert "Nothing was moved" not in str(e.value)
+    mail.move_message.assert_awaited_once_with(42, destination)
 
 
 @pytest.mark.parametrize(
@@ -316,7 +365,8 @@ async def test_a_clear_refusal_by_the_mail_app(mocker, switches, code):
 
 
 @pytest.mark.parametrize("answer", ["timeout", 423, 503])
-async def test_the_client_sends_the_move_exactly_once(answer):
+@pytest.mark.parametrize("destination", [TRASH, INBOX])
+async def test_the_client_sends_the_move_exactly_once(answer, destination):
     # 423 and 503 are answers the client otherwise sends a POST again for.
     sent: list[str] = []
 
@@ -332,7 +382,7 @@ async def test_the_client_sends_the_move_exactly_once(answer):
     client = MailClient(http, "dot")
 
     with pytest.raises((httpx2.ReadTimeout, httpx2.HTTPStatusError)):
-        await client.move_message(42, TRASH, send_once=True)
+        await client.move_message(42, destination)
 
     assert sent == ["/index.php/apps/mail/api/messages/42/move"]
 

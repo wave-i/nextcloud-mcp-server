@@ -458,22 +458,32 @@ def refuse_blocked_call(name: str, arguments: dict[str, Any]) -> None:
         )
 
 
-def _bin_role(mailbox: dict[str, Any], account: dict[str, Any]) -> str | None:
-    """``"trash"`` or ``"junk"`` if this mailbox is one, else None."""
+def _bin_roles(mailbox: dict[str, Any], account: dict[str, Any]) -> set[str]:
+    """Every bin role (``"trash"``, ``"junk"``) that any sign gives this mailbox.
+
+    The signs are the special-use roles, the account's ``trashMailboxId`` /
+    ``junkMailboxId`` and well-known folder names. They can disagree: Mail
+    checks each of its folder settings on its own. So all of them count.
+    """
+    marked = _special_roles(mailbox)
+    names = _name_variants(mailbox)
+    mailbox_id = mailbox.get("databaseId")
+    return {
+        role
+        for role in _BIN_ROLES
+        if role in marked
+        or (mailbox_id is not None and mailbox_id == account.get(f"{role}MailboxId"))
+        or names & _BIN_NAMES[role]
+    }
+
+
+def _special_roles(mailbox: dict[str, Any]) -> set[str]:
+    """The mailbox's special-use roles, lower-cased."""
     roles = {str(r).lower() for r in mailbox.get("specialUse") or []}
     special_role = mailbox.get("specialRole")
     if isinstance(special_role, str):
         roles.add(special_role.lower())
-    mailbox_id = mailbox.get("databaseId")
-    names = _name_variants(mailbox)
-    for role in _BIN_ROLES:
-        if role in roles:
-            return role
-        if mailbox_id is not None and mailbox_id == account.get(f"{role}MailboxId"):
-            return role
-        if names & _BIN_NAMES[role]:
-            return role
-    return None
+    return roles
 
 
 def _name_variants(mailbox: dict[str, Any]) -> set[str]:
@@ -566,17 +576,16 @@ async def _look_up_destination(
 
 
 def _bin_roles_around(
-    destination: dict[str, Any],
+    mailbox: dict[str, Any],
     account: dict[str, Any],
     mailboxes: list[dict[str, Any]],
-) -> list[str]:
-    """The roles (trash, junk) of the bins the destination is, or is inside."""
-    roles = []
-    for mailbox in mailboxes:
-        role = _bin_role(mailbox, account)
-        if role is not None and _is_inside(destination, mailbox):
-            roles.append(role)
-    return roles
+) -> tuple[set[str], set[str]]:
+    """The bin roles of the mailbox itself, and of the mailboxes it is below."""
+    above: set[str] = set()
+    for other in mailboxes:
+        if other is not mailbox and _is_inside(mailbox, other):
+            above |= _bin_roles(other, account)
+    return _bin_roles(mailbox, account), above
 
 
 def _bin_refusal(destination_mailbox_id: int, role: str) -> str:
@@ -585,6 +594,11 @@ def _bin_refusal(destination_mailbox_id: int, role: str) -> str:
         "and a move there is a delete with a delay. Ask the user to do it in "
         "Nextcloud."
     )
+
+
+def _worst_role(roles: set[str]) -> str:
+    """Junk wins over trash: nothing may go there, whatever else it is."""
+    return "junk" if "junk" in roles else "trash"
 
 
 async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | None:
@@ -601,10 +615,10 @@ async def mail_move_refusal(mail: Any, destination_mailbox_id: int) -> str | Non
     if isinstance(found, str):
         return found
     account, mailboxes, destination = found
-    roles = _bin_roles_around(destination, account, mailboxes)
-    if not roles:
+    own, above = _bin_roles_around(destination, account, mailboxes)
+    if not own | above:
         return None
-    return _bin_refusal(destination_mailbox_id, roles[0])
+    return _bin_refusal(destination_mailbox_id, _worst_role(own | above))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -631,6 +645,8 @@ async def mail_move_check(
     ``MCP_ALLOW_MAIL_TRASH``, into the trash mailbox of the message's own
     account (the account's ``trashMailboxId``, not a subfolder or a
     look-alike), for a message that is not already in the trash or below it.
+    Any sign of junk on that mailbox, or a bin above it, rules the exception
+    out, even if the account names the mailbox as its trash.
     Looks at the message first. Raises ``ToolError`` for everything else,
     before anything is sent.
     """
@@ -640,14 +656,15 @@ async def mail_move_check(
     if isinstance(found, str):
         raise _mail_move_error(found)
     account, mailboxes, destination = found
-    roles = _bin_roles_around(destination, account, mailboxes)
+    own, above = _bin_roles_around(destination, account, mailboxes)
+    roles = own | above
     if not roles:
         return None
     if "junk" in roles:
         raise _mail_move_error(_bin_refusal(destination_mailbox_id, "junk"))
     if not mail_trash_allowed():
         raise _mail_move_error(
-            _bin_refusal(destination_mailbox_id, roles[0])
+            _bin_refusal(destination_mailbox_id, "trash")
             + " "
             + trash_retention_note(account)
         )
@@ -658,6 +675,13 @@ async def mail_move_check(
             f"mailbox {destination_mailbox_id} is inside the trash or looks "
             "like one, but only the account's own trash mailbox itself "
             f"({where}) may take a message. Nothing was moved."
+        )
+    if above:
+        raise _mail_move_error(
+            f"mailbox {destination_mailbox_id} is set as the account's trash but "
+            "is inside another trash mailbox, so it is unclear which one is the "
+            "trash. Ask the user to check the account's default folders in "
+            "Nextcloud Mail. Nothing was moved."
         )
     try:
         record = await mail.get_message_record(message_id)
@@ -687,7 +711,7 @@ async def mail_move_check(
             "account's trash. Nothing was moved."
         )
     if any(
-        _bin_role(m, account) == "trash" and _is_inside(source, m) for m in mailboxes
+        "trash" in _bin_roles(m, account) and _is_inside(source, m) for m in mailboxes
     ):
         raise _mail_move_error(
             f"message {message_id} is already in the trash (mailbox "
@@ -695,6 +719,91 @@ async def mail_move_check(
             "the user to do it in Nextcloud. Nothing was moved."
         )
     return MailTrashMove(account=account, trash_mailbox_id=trash_id)
+
+
+# What a drafts mailbox must not be at the same time. ``all`` and ``flagged``
+# are views of other mailboxes on some servers.
+_NOT_DRAFTS_ROLES = ("trash", "junk", "inbox", "sent", "archive", "all", "flagged")
+_NOT_DRAFTS_SETTINGS = ("trash", "junk", "sent", "archive", "snooze")
+
+
+async def mail_draft_check(mail: Any, account_id: int) -> None:
+    """Refuse to save a draft unless it is clear that it lands in Drafts.
+
+    Mail writes a draft to whatever mailbox the account's ``draftsMailboxId``
+    names and does not check what that is. A bin there would purge the draft.
+    While the switch is on, that mailbox must exist in this very account, be
+    neither trash nor junk nor below one, and have no other role. An account
+    without the setting is refused too: Mail would create a mailbox by itself.
+    Raises ``ToolError`` before anything is staged. The folder settings are
+    read right before the save; a change after that is not noticed.
+    """
+    if not destructive_tools_disabled():
+        return
+    reason = await _draft_refusal(mail, account_id)
+    if reason is not None:
+        raise ToolError(
+            f"nc_mail_save_draft: refused on this server because {_KEY} is set. "
+            f"{reason} Nothing was sent and no draft was saved."
+        )
+
+
+async def _draft_refusal(mail: Any, account_id: int) -> str | None:
+    fix = (
+        "Ask the user to check the account's default folders in Nextcloud Mail "
+        "(account settings)."
+    )
+    try:
+        accounts = [
+            a
+            for a in await mail.list_accounts()
+            if a.get("id", a.get("accountId")) == account_id
+        ]
+        if len(accounts) != 1:
+            return (
+                f"mail account {account_id} was not found. Use an id from "
+                "nc_mail_list_accounts."
+            )
+        account = accounts[0]
+        drafts_id = account.get("draftsMailboxId")
+        if drafts_id is None:
+            return f"mail account {account_id} has no Drafts mailbox set. {fix}"
+        mailboxes = await mail.get_mailboxes(account_id)
+        found = [m for m in mailboxes if m.get("databaseId") == drafts_id]
+        if len(found) != 1 or found[0].get("accountId", account_id) != account_id:
+            return (
+                f"the Drafts mailbox {drafts_id} set for mail account {account_id} "
+                f"is not one of its mailboxes. {fix}"
+            )
+        drafts = found[0]
+        own, above = _bin_roles_around(drafts, account, mailboxes)
+        if own | above:
+            return (
+                f"the Drafts mailbox {drafts_id} set for mail account {account_id} "
+                f"is the {_worst_role(own | above)} mailbox or inside it, where a "
+                f"draft can be deleted by itself. {fix}"
+            )
+        others = _special_roles(drafts) & set(_NOT_DRAFTS_ROLES) | {
+            name
+            for name in _NOT_DRAFTS_SETTINGS
+            if account.get(f"{name}MailboxId") == drafts_id
+        }
+        if others:
+            return (
+                f"the Drafts mailbox {drafts_id} set for mail account {account_id} "
+                f"is also its {', '.join(sorted(others))} mailbox. {fix}"
+            )
+    except Exception:
+        logger.warning(
+            "Could not check the drafts mailbox of mail account %s; refusing the draft",
+            account_id,
+            exc_info=True,
+        )
+        return (
+            f"the Drafts mailbox of mail account {account_id} could not be "
+            "checked. Try again later."
+        )
+    return None
 
 
 def calendar_delete_refusal(reason: str) -> ToolError:
