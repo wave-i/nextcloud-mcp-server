@@ -35,6 +35,7 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.mail import (
+    DraftMayExistError,
     InvalidSearchFilter,
     MailboxNotCachedError,
     MailClient,
@@ -1042,10 +1043,11 @@ async def test_save_draft_discards_the_staged_draft_when_the_move_fails(mocker):
     )
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
-    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+    with pytest.raises(DraftMayExistError) as exc_info:
         await client.save_draft(1, [], "Hi", "body")
 
-    assert exc_info.value is move_error
+    # A 500 can come after Mail wrote the draft to IMAP.
+    assert exc_info.value.__cause__ is move_error
     assert mock_make_request.call_args_list[-1].args == (
         "DELETE",
         "/apps/mail/api/drafts/42",
@@ -1069,11 +1071,166 @@ async def test_save_draft_reports_the_move_error_when_cleanup_also_fails(
     )
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(DraftMayExistError) as exc_info:
+        await client.save_draft(1, [], "Hi", "body")
+
+    assert exc_info.value.__cause__ is move_error
+    assert "Could not discard staged mail draft 42" in caplog.text
+
+
+def _mail_server(*answers) -> tuple[MailClient, list[tuple[str, str]]]:
+    """A client on a fake server, so the retry layer runs for real.
+
+    Each answer is a status with a JSON body, raw bytes, or an exception. A
+    request beyond the given answers fails the test.
+    """
+    sent: list[tuple[str, str]] = []
+    queue = list(answers)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append((request.method, request.url.path))
+        assert queue, f"unexpected request: {sent}"
+        answer = queue.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        if isinstance(body, bytes):
+            return httpx2.Response(status, content=body)
+        return httpx2.Response(status, json=body)
+
+    http = httpx2.AsyncClient(
+        base_url="https://nc.example.com", transport=httpx2.MockTransport(handler)
+    )
+    return MailClient(http, "testuser"), sent
+
+
+_STAGED = (201, {"status": "success", "data": {"id": 42}})
+_MOVED = (202, {"status": "success", "data": "Message moved to IMAP"})
+_DISCARDED = (202, {"status": "success", "data": "Message deleted"})
+_CREATE = ("POST", "/index.php/apps/mail/api/drafts")
+_MOVE = ("POST", "/index.php/apps/mail/api/drafts/move/42")
+_DISCARD = ("DELETE", "/index.php/apps/mail/api/drafts/42")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx2.ReadTimeout("lost"),
+        httpx2.RemoteProtocolError("closed"),
+        (500, {}),
+        (502, {}),
+        (503, {}),
+        (504, {}),
+        (408, {}),
+        (201, b"<html>not json"),
+        (201, {"status": "success", "data": None}),
+    ],
+    ids=str,
+)
+async def test_save_draft_unclear_create_is_sent_once_and_reported(answer):
+    """Mail may have staged the draft: no resend, no move, and the caller is told."""
+    client, sent = _mail_server(answer)
+
+    with pytest.raises(DraftMayExistError) as exc_info:
+        await client.save_draft(1, [], "Hi", "body")
+
+    assert exc_info.value.__cause__ is not None
+    assert sent == [_CREATE]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (400, {}),
+        (403, {}),
+        (429, {}),
+        httpx2.ConnectError("refused"),
+        httpx2.ConnectTimeout("slow"),
+    ],
+    ids=str,
+)
+async def test_save_draft_refused_create_is_a_plain_failure(answer):
+    """Nothing can have been saved, so the original error stands."""
+    client, sent = _mail_server(answer)
+
+    with pytest.raises((httpx2.HTTPStatusError, httpx2.RequestError)):
+        await client.save_draft(1, [], "Hi", "body")
+
+    assert sent == [_CREATE]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx2.ReadTimeout("lost"),
+        (500, {}),
+        (503, {}),
+        (202, b"<html>not json"),
+    ],
+    ids=str,
+)
+@pytest.mark.parametrize("cleanup", [_DISCARDED, (404, {})], ids=["removed", "gone"])
+async def test_save_draft_unclear_move_is_sent_once_and_reported(answer, cleanup):
+    """The draft may be on IMAP already, whatever the clean-up says."""
+    client, sent = _mail_server(_STAGED, answer, cleanup)
+
+    with pytest.raises(DraftMayExistError):
+        await client.save_draft(1, [], "Hi", "body")
+
+    assert sent == [_CREATE, _MOVE, _DISCARD]
+
+
+async def test_save_draft_refused_move_with_clean_up_is_a_plain_failure():
+    client, sent = _mail_server(_STAGED, (400, {}), _DISCARDED)
+
     with pytest.raises(httpx2.HTTPStatusError) as exc_info:
         await client.save_draft(1, [], "Hi", "body")
 
-    assert exc_info.value is move_error
-    assert "Could not discard staged mail draft 42" in caplog.text
+    assert exc_info.value.response.status_code == 400
+    assert sent == [_CREATE, _MOVE, _DISCARD]
+
+
+async def test_save_draft_refused_move_without_clean_up_is_unclear():
+    """The staged draft stayed behind, and Mail's background job can still save it."""
+    client, sent = _mail_server(_STAGED, (401, {}), (401, {}))
+
+    with pytest.raises(DraftMayExistError):
+        await client.save_draft(1, [], "Hi", "body")
+
+    assert sent == [_CREATE, _MOVE, _DISCARD]
+
+
+async def test_save_draft_sends_no_send_time_and_only_draft_routes():
+    """No outbox route and no ``sendAt``: nothing that Mail could send later."""
+    bodies: list[bytes] = []
+    paths: list[str] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        paths.append(request.url.path)
+        bodies.append(request.content)
+        status, body = _MOVED if "/move/" in request.url.path else _STAGED
+        return httpx2.Response(status, json=body)
+
+    http = httpx2.AsyncClient(
+        base_url="https://nc.example.com", transport=httpx2.MockTransport(handler)
+    )
+    await MailClient(http, "testuser").save_draft(
+        1, [{"email": "a@b.com"}], "Hi", "body", cc=[{"email": "c@d.com"}]
+    )
+
+    assert paths == [_CREATE[1], _MOVE[1]]
+    assert set(json.loads(bodies[0])) == {
+        "accountId",
+        "subject",
+        "isHtml",
+        "smimeSign",
+        "smimeEncrypt",
+        "to",
+        "cc",
+        "bodyPlain",
+        "isAiGenerated",
+    }
+    assert bodies[1] == b""
 
 
 # ── Response parsing properties ─────────────────────────────────────────

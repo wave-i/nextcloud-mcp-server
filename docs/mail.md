@@ -94,9 +94,18 @@ Things worth knowing:
   `X-AI-Generated: 1` header into the draft and pre-ticks "Mark as AI
   generated" when the draft is opened in Nextcloud Mail. The person sending it
   can untick it there.
-- **A failed save leaves no staging record behind.** If writing to IMAP fails,
-  the tool deletes the staging record before reporting the error. Mail would
-  otherwise keep it, marked failed, where nothing lists it.
+- **A failed save is cleaned up.** If writing to IMAP fails, the tool deletes
+  the staging record before reporting the error. Mail would otherwise keep it,
+  marked failed, where nothing lists it.
+- **Without a clear answer, look before saving again.** The tool sends each of
+  the two calls once and never resends them. After a timeout, a lost connection,
+  a server error (5xx) or a clean-up that failed, it can't know whether the
+  draft exists, and its error says so. The draft may already be in Drafts, or
+  still be staged: Mail's background job runs every five minutes and writes
+  staged drafts older than five minutes to the Drafts mailbox, so a late draft
+  usually shows up within 15 minutes, and later if Nextcloud's cron is late.
+  Saving again before that can leave two drafts. Nothing is sent in any of
+  these cases.
 
 **Operators with a fixed OIDC client:** `mail.draft` must be in that client's
 allowed scopes. Otherwise no token can carry it, the tool is hidden from

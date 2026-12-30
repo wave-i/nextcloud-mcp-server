@@ -16,7 +16,7 @@ import httpx2
 import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
-from nextcloud_client.mail import InvalidSearchFilter
+from nextcloud_client.mail import DraftMayExistError, InvalidSearchFilter
 from pydantic import ValidationError
 
 from nextcloud_mcp_server.models.auth import CORE_SCOPES
@@ -334,6 +334,60 @@ async def test_save_draft_failure_says_nothing_was_sent(mail_tools, fake_mail):
     assert "500" in message
     assert "Could not save draft message" in message
     assert "Nothing was sent" in message
+
+
+async def _save_draft_error(mail_tools) -> str:
+    tool = mail_tools["nc_mail_save_draft"]
+    kwargs = _validated(tool, account_id=1, to=[], subject="Hi", body="body")
+    with pytest.raises(MCPError) as exc_info:
+        await tool.fn(ctx=_ctx(), **kwargs)
+    return str(exc_info.value)
+
+
+async def test_save_draft_without_a_clear_answer_says_look_first(mail_tools, fake_mail):
+    """The draft can still turn up minutes later: a blind second save doubles it."""
+    unclear = DraftMayExistError()
+    unclear.__cause__ = httpx2.ReadTimeout("https://nc.example.com/secret-path")
+    fake_mail.save_draft.side_effect = unclear
+
+    message = await _save_draft_error(mail_tools)
+
+    assert "ReadTimeout" in message
+    assert "may or may not have been saved in account 1" in message
+    assert "Nothing was sent" in message
+    assert "Do NOT save it again now" in message
+    assert "Drafts mailbox first" in message
+    assert "within 15 minutes" in message
+    assert "no draft was saved" not in message
+    assert "secret-path" not in message
+    fake_mail.save_draft.assert_awaited_once()
+
+
+async def test_save_draft_that_never_reached_the_server_says_so(mail_tools, fake_mail):
+    fake_mail.save_draft.side_effect = httpx2.ConnectError("refused")
+
+    message = await _save_draft_error(mail_tools)
+
+    assert "Nothing was sent and no draft was saved" in message
+
+
+async def test_save_draft_failing_before_the_save_says_nothing_was_saved(
+    mail_tools, fake_mail
+):
+    """Reading the signature comes first; a timeout there leaves no draft."""
+    fake_mail.list_accounts.side_effect = httpx2.ReadTimeout("lost")
+
+    message = await _save_draft_error(mail_tools)
+
+    assert "Nothing was sent and no draft was saved" in message
+    fake_mail.save_draft.assert_not_awaited()
+
+
+def test_save_draft_description_says_look_before_saving_again(mail_tools):
+    """The answer itself can get lost, so the description has to say it too."""
+    description = " ".join(mail_tools["nc_mail_save_draft"].description.split())
+    assert "before you save it again" in description
+    assert "within 15 minutes" in description
 
 
 def test_save_draft_requires_only_the_draft_scope(mail_tools):

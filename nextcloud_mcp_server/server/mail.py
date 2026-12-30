@@ -15,6 +15,7 @@ from mcp.types import CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.mail import (
     DEFAULT_TAG_COLOR,
+    DraftMayExistError,
     InvalidSearchFilter,
     MailboxNotCachedError,
 )
@@ -623,6 +624,13 @@ def _recipient_dicts(recipients: list[MailRecipient] | None) -> list[dict[str, s
     ]
 
 
+def _failure(error: BaseException | None) -> str:
+    """An error in a few words: the status or the type, never the URL."""
+    if isinstance(error, HTTPStatusError):
+        return f"HTTP {error.response.status_code}"
+    return type(error).__name__
+
+
 @require_scopes("mail.draft")
 @instrument_tool
 async def nc_mail_save_draft(
@@ -660,6 +668,11 @@ async def nc_mail_save_draft(
     tool. To revise one, save a new draft and ask the user to discard the old
     one.
 
+    If a call fails without a clear answer, the draft may exist all the same:
+    Nextcloud can still put it into the Drafts mailbox by itself, usually
+    within 15 minutes. Look there (nc_mail_list_mailboxes, then
+    nc_mail_list_messages) before you save it again, or the user gets it twice.
+
     The draft is marked as AI-generated, which Nextcloud Mail (5.12 and
     later) shows when the draft is opened. The person sending it can remove
     the marker.
@@ -692,6 +705,13 @@ async def nc_mail_save_draft(
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
         )
+    except (RequestError, HTTPStatusError) as e:
+        raise MCPError(
+            code=-1,
+            message="Could not read the mail account's settings "
+            f"({_failure(e)}). Nothing was sent and no draft was saved.",
+        ) from e
+    try:
         result = await client.mail.save_draft(
             account_id=account_id,
             to=to_list,
@@ -701,15 +721,28 @@ async def nc_mail_save_draft(
             cc=cc_list or None,
             bcc=bcc_list or None,
         )
+    except DraftMayExistError as e:
+        raise MCPError(
+            code=-1,
+            message=f"No clear answer from Nextcloud ({_failure(e.__cause__)}): "
+            f"the draft may or may not have been saved in account {account_id}. "
+            "Nothing was sent. Do NOT save it again now. Look in the account's "
+            "Drafts mailbox first (nc_mail_list_mailboxes, then "
+            "nc_mail_list_messages). If it is not there, Nextcloud can still "
+            "put it there by itself, usually within 15 minutes. Tell the user, "
+            "and save it again only if it is still missing after that.",
+        ) from e
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error saving draft: {e}. Nothing was sent."
+            code=-1,
+            message=f"Nextcloud was not reached ({_failure(e)}). "
+            "Nothing was sent and no draft was saved.",
         ) from e
     except HTTPStatusError as e:
         raise MCPError(
             code=-1,
             message=f"Failed to save draft: {e.response.status_code} "
-            f"{e.response.text[:500]}. Nothing was sent.",
+            f"{e.response.text[:500]}. Nothing was sent and no draft was saved.",
         ) from e
 
     # Mail 3.3-6.0 answer the move with {"status", "data": "Message moved to

@@ -32,9 +32,17 @@ from email.message import Message
 from typing import Any, Literal
 from urllib.parse import quote
 
-from httpx2 import HTTPStatusError, RequestError, Response, TimeoutException
+from httpx2 import (
+    ConnectError,
+    ConnectTimeout,
+    HTTPStatusError,
+    PoolTimeout,
+    RequestError,
+    Response,
+    TimeoutException,
+)
 
-from .base import BaseNextcloudClient
+from .base import BaseNextcloudClient, ResponseTooLarge
 from .ocs import (
     OCS_REQUEST_HEADERS,
     describe_ocs_failure,
@@ -65,6 +73,42 @@ class MailboxNotCachedError(Exception):
     def __init__(self, mailbox_id: int):
         super().__init__(f"Mailbox {mailbox_id} is not cached yet")
         self.mailbox_id = mailbox_id
+
+
+class DraftMayExistError(Exception):
+    """A draft save failed in a way that leaves open whether the draft exists.
+
+    Raised by :meth:`MailClient.save_draft`; the underlying error is the
+    ``__cause__``. The draft may be in the Drafts mailbox already, or still be
+    staged in Mail's database, from where Mail's own background job puts it
+    there some minutes later. Saving again right away can make a second draft.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("It is unknown whether the draft was saved")
+
+
+#: What a draft write can end in: an error status, a failed request, an answer
+#: that is too large or not JSON, or (clean-up only) 429 to the last attempt.
+_DRAFT_WRITE_ERRORS = (
+    HTTPStatusError,
+    RequestError,
+    ResponseTooLarge,
+    ValueError,
+    RuntimeError,
+)
+
+
+def _certainly_not_done(error: Exception) -> bool:
+    """True when a write that was sent once certainly had no effect.
+
+    That is an answer that refuses the request, or a connection that was never
+    made. A 5xx, a 408, a timeout or an unreadable answer proves nothing.
+    """
+    if isinstance(error, HTTPStatusError):
+        status = error.response.status_code
+        return status < 500 and status != 408
+    return isinstance(error, (ConnectError, ConnectTimeout, PoolTimeout))
 
 
 #: Outcome of :meth:`MailClient.sync_mailbox_changes`.
@@ -250,7 +294,12 @@ class MailClient(BaseNextcloudClient):
         return response.json()
 
     async def _api_write(
-        self, method: str, path: str, json_data: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        json_data: dict[str, Any] | None = None,
+        *,
+        send_once: bool = False,
     ) -> Any:
         """Send a mutating request to a direct API endpoint.
 
@@ -262,6 +311,7 @@ class MailClient(BaseNextcloudClient):
             method: ``POST``, ``PUT`` or ``DELETE``.
             path: Path relative to :attr:`API_BASE` (e.g. ``/outbox``).
             json_data: JSON body to send, or ``None`` for a bodyless call.
+            send_once: Never resend, whatever comes back (see ``retry_on_429``).
 
         Returns:
             The parsed JSON response body, or ``{}`` when there is no body.
@@ -278,6 +328,7 @@ class MailClient(BaseNextcloudClient):
             f"{self.API_BASE}{path}",
             json=json_data,
             headers=headers,
+            **({"send_once": True} if send_once else {}),
         )
         # ``_make_request`` (base) already raised on any non-2xx status. Several
         # write routes legitimately return an empty body (setFlags returns a
@@ -748,7 +799,10 @@ class MailClient(BaseNextcloudClient):
             bcc=bcc,
             ai_generated=True,
         )
-        result = await self._api_write("POST", "/drafts", json_data=payload)
+        # Once: a resend of a request that did land would make a second draft.
+        result = await self._api_write(
+            "POST", "/drafts", json_data=payload, send_once=True
+        )
         draft = result.get("data") if isinstance(result, dict) else None
         if not isinstance(draft, dict) or not isinstance(draft.get("id"), int):
             # Raise rather than return, for the same reason as send_message: the
@@ -776,7 +830,8 @@ class MailClient(BaseNextcloudClient):
         Returns:
             The response body, ``{"status": "success", "data": "Message moved to IMAP"}``.
         """
-        return await self._api_write("POST", f"/drafts/move/{draft_id}")
+        # Once: Mail may have written the draft to IMAP before it answered an error.
+        return await self._api_write("POST", f"/drafts/move/{draft_id}", send_once=True)
 
     async def delete_local_draft(self, draft_id: int) -> None:
         """Delete a draft that is still staged in the Mail app's database.
@@ -807,9 +862,15 @@ class MailClient(BaseNextcloudClient):
         writes it to IMAP. Neither step sends anything.
 
         If the move fails, the staged record is deleted before the error is
-        re-raised. Mail would keep it marked ``failed``, and since nothing lists
+        raised. Mail would keep it marked ``failed``, and since nothing lists
         local drafts and the background move skips failed ones, it would be
         orphaned in the database.
+
+        Neither step is ever resent. When an error leaves open whether the draft
+        exists, :class:`DraftMayExistError` is raised instead of the error
+        itself. That includes a staged record that stayed behind: Mail's
+        ``DraftsJob`` runs every five minutes and writes records older than five
+        minutes to the Drafts mailbox by itself.
 
         Args:
             account_id: The mail account the draft belongs to.
@@ -824,39 +885,57 @@ class MailClient(BaseNextcloudClient):
             ``{"draft", "response"}``: the staged ``LocalMessage`` dict, and the
             move step's response body. The staged record's ``id`` is stale once
             the move succeeds, since Mail deletes the record.
+
+        Raises:
+            DraftMayExistError: It is unknown whether the draft was saved. The
+                underlying error is its ``__cause__``.
+            HTTPStatusError: Mail refused the draft; none was saved.
+            RequestError: The server was not reached; no draft was saved.
         """
-        draft = await self.create_draft(
-            account_id,
-            to,
-            subject,
-            body,
-            is_html=is_html,
-            cc=cc,
-            bcc=bcc,
-        )
+        try:
+            draft = await self.create_draft(
+                account_id,
+                to,
+                subject,
+                body,
+                is_html=is_html,
+                cc=cc,
+                bcc=bcc,
+            )
+        except _DRAFT_WRITE_ERRORS as e:
+            if _certainly_not_done(e):
+                raise
+            raise DraftMayExistError from e
         draft_id = draft["id"]
         try:
             move_result = await self.move_draft_to_imap(draft_id)
-        except (HTTPStatusError, RequestError):
-            await self._discard_staged_draft(draft_id)
-            raise
+        except _DRAFT_WRITE_ERRORS as e:
+            discarded = await self._discard_staged_draft(draft_id)
+            if discarded and _certainly_not_done(e):
+                raise
+            raise DraftMayExistError from e
         return {"draft": draft, "response": move_result}
 
-    async def _discard_staged_draft(self, draft_id: int) -> None:
+    async def _discard_staged_draft(self, draft_id: int) -> bool:
         """Best-effort removal of a staged draft after its move failed.
 
         Fail-open on purpose: the move error is what the caller needs to see,
         so a cleanup failure is logged instead of replacing it. A 404 here
         usually means the move did complete and only its response was lost.
+
+        Returns:
+            Whether Mail confirmed the removal.
         """
         try:
             await self.delete_local_draft(draft_id)
-        except (HTTPStatusError, RequestError) as e:
+            return True
+        except _DRAFT_WRITE_ERRORS as e:
             logger.warning(
                 "Could not discard staged mail draft %s after a failed move: %s",
                 draft_id,
                 e,
             )
+            return False
 
     async def set_flags(self, message_id: int, flags: dict[str, bool]) -> None:
         """Set IMAP flags on a message.
